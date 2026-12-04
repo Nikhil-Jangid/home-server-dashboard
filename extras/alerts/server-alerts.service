@@ -1,0 +1,25 @@
+[Unit]
+Description=Phone alerts about the server's health (network, power, drives, temperature)
+After=network-online.target tailscaled.service local-fs.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/server-alerts.conf
+ExecStart=/usr/local/bin/server-alerts
+Restart=always
+RestartSec=5
+DynamicUser=yes
+StateDirectory=server-alerts
+ProtectSystem=strict
+# read-only rather than hidden, so drives mounted under /home still count as mounted
+ProtectHome=read-only
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

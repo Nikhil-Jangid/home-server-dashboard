@@ -1,0 +1,34 @@
+#!/bin/bash
+# smartd hook: send smartd's drive-health warnings to your phone through ntfy.
+# Installed as /etc/smartmontools/run.d/20ntfy; smartd-runner calls it with SMARTD_DEVICE,
+# SMARTD_FAILTYPE, SMARTD_MESSAGE and SMARTD_DEVICEINFO set. Uses the topic in /etc/server-alerts.conf.
+CONF=${SERVER_ALERTS_CONF:-/etc/server-alerts.conf}
+# shellcheck disable=SC1090
+. "$CONF" 2>/dev/null || exit 0
+[ -n "${NTFY_TOPIC:-}" ] || exit 0
+dev=${SMARTD_DEVICE:-unknown drive}
+if [ "${SMARTD_FAILTYPE:-}" = "EmailTest" ]; then
+    title="$(hostname): drive health alerts are on"; prio=default; tags=floppy_disk
+    body="smartd will send a message here if $dev (or any other drive) reports a health problem."
+elif [ "${SMARTD_FAILTYPE:-}" = "Temperature" ]; then
+    title="$(hostname): drive too hot ($dev)"; prio=high; tags=fire,floppy_disk
+    body="${SMARTD_MESSAGE:-$dev reached its temperature limit}
+Drives wear out fast when they run hot. Check the airflow around the server. ($(date '+%d %b %H:%M'))"
+else
+    title="$(hostname): drive problem on $dev"; prio=urgent; tags=rotating_light,floppy_disk
+    body="${SMARTD_FAILTYPE:-SMART}: ${SMARTD_MESSAGE:-run: sudo smartctl -a $dev}
+Drive: ${SMARTD_DEVICEINFO:-$dev}
+Copy anything important off this drive soon. ($(date '+%d %b %H:%M'))"
+fi
+if [ -n "${SMARTD_NTFY_FOREGROUND:-}" ]; then   # tests: one attempt, no background
+    curl -fsS -m 10 -H "Title: $title" -H "Priority: $prio" -H "Tags: $tags" \
+        --data-binary "$body" "${NTFY_SERVER:-https://ntfy.sh}/$NTFY_TOPIC" >/dev/null 2>&1
+    exit 0
+fi
+# Deliver in the background, retrying every minute for up to 12 hours (the internet may be down).
+setsid bash -c '
+    for i in $(seq 1 720); do
+        curl -fsS -m 10 -H "Title: $1" -H "Priority: $2" -H "Tags: $3" --data-binary "$4" "$5" >/dev/null 2>&1 && exit 0
+        sleep 60
+    done' _ "$title" "$prio" "$tags" "$body" "${NTFY_SERVER:-https://ntfy.sh}/$NTFY_TOPIC" </dev/null >/dev/null 2>&1 &
+exit 0

@@ -1,0 +1,10 @@
+[Unit]
+Description=Screen off while the laptop lid is closed
+After=systemd-logind.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/lid-display.sh
+
+[Install]
+WantedBy=multi-user.target

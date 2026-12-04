@@ -1,0 +1,24 @@
+# /etc/server-alerts.conf: settings for server-alerts and the smartd hook. Only root can read it.
+# After a change: sudo systemctl restart server-alerts
+
+# Your ntfy topic. Pick a long random name: anyone who knows it can read your alerts and send you
+# fake ones. Subscribe to the same topic in the ntfy app on your phone.
+NTFY_TOPIC=
+
+# Your own ntfy server, if you run one (default https://ntfy.sh).
+#NTFY_SERVER=https://ntfy.sh
+
+# Optional heartbeat: a URL pinged every minute (for example a free check at healthchecks.io). That
+# service alerts you when the pings stop, which is the only way to hear about a server that is dead.
+#HC_URL=
+
+# Everything below is detected by itself. Uncomment a line only to change it.
+#BOND=bond0            # empty: no bond checks
+#ETH=enp3s0            # the bond's Ethernet port
+#WIFI=wlp2s0           # the bond's Wi-Fi port
+#WATCH_MOUNTS="/mnt/media /mnt/backup"   # default: every fstab entry mounted at boot, except / and /boot
+#SHUTDOWN_PCT=15       # default: UPower's PercentageAction
+#DISK_FULL=90
+#DISK_OK=85
+#TEMP_HOT=85
+#TEMP_OK=75
