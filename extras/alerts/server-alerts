@@ -1,0 +1,405 @@
+#!/usr/bin/env bash
+# server-alerts: phone notifications (ntfy) about the server's health.
+#   - a network bond switches Ethernet -> Wi-Fi, and back
+#   - the bond's Wi-Fi backup is down for 5 minutes while Ethernet carries traffic, and when it is back
+#   - after an outage (no internet, power cut, reboot): how long the server was offline
+#   - Tailscale broken while the internet works, and recovery
+#   - power cut / power back, battery every 10%, warning before the low-battery shutdown
+#   - a drive that should be mounted is missing, and when it is back
+#   - a drive passes 90% full, and when it is back under 85%
+#   - CPU at 85C+ for 2 minutes, and when it is back under 75C
+#   - optional heartbeat to a healthchecks.io-style URL, which alerts while the server is unreachable
+# Checks for things this machine doesn't have (no bond, no battery, no Tailscale) switch themselves off.
+# Alerts go through an outbox on disk: anything that can't be delivered (no internet during a power
+# cut, shutdown before delivery) is sent in order once the server is online again.
+#
+# Settings come from the environment (systemd EnvironmentFile=/etc/server-alerts.conf); see
+# alerts.conf.example. `server-alerts --test` sends one test notification and exits.
+set -u
+: "${NTFY_TOPIC:?NTFY_TOPIC is not set (see /etc/server-alerts.conf)}"
+SERVER=${NTFY_SERVER:-https://ntfy.sh}
+SERVER=${SERVER%/}
+HC_URL=${HC_URL:-}
+HOST=$(hostname)
+
+# ---- delivery ----
+send() { # title priority tags body; returns curl's status
+    curl -fsS -m 10 -H "Title: $1" -H "Priority: $2" -H "Tags: $3" \
+        --data-binary "$4" "$SERVER/$NTFY_TOPIC" >/dev/null 2>&1
+}
+
+if [ "${1:-}" = "--test" ]; then
+    if send "$HOST: alerts are on" default white_check_mark \
+        "This is a test from server-alerts. You'll get a message here when something on the server needs you."; then
+        echo "sent: check your phone"; exit 0
+    fi
+    echo "could not reach $SERVER (check NTFY_SERVER, NTFY_TOPIC and the internet)" >&2; exit 1
+fi
+
+# ---- where to look (every path can be overridden, which the tests use) ----
+SYS_NET=${SYS_NET:-/sys/class/net}
+POWER_DIR=${POWER_DIR:-/sys/class/power_supply}
+UPOWER_CONF=${UPOWER_CONF:-/etc/UPower/UPower.conf}
+FSTAB=${FSTAB:-/etc/fstab}
+MOUNTINFO=${MOUNTINFO:-/proc/self/mountinfo}
+UPTIME_FILE=${UPTIME_FILE:-/proc/uptime}
+BOOT_ID_FILE=${BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}
+TEMP_GLOB=${TEMP_GLOB:-/sys/class/thermal/thermal_zone*/temp}
+STATE_DIR=${STATE_DIRECTORY:-/var/lib/server-alerts}
+NET_URL=${NET_URL:-$SERVER/v1/health}
+DF_CMD=${DF_CMD:-df --output=pcent,target -x tmpfs -x devtmpfs -x overlay -x squashfs -x efivarfs}
+if [ -z "${TS_STATUS_CMD+x}" ]; then
+    if command -v tailscale >/dev/null 2>&1; then TS_STATUS_CMD="tailscale status --json"; else TS_STATUS_CMD=""; fi
+fi
+
+# ---- thresholds and timing ----
+TEMP_HOT=${TEMP_HOT:-85}; TEMP_OK=${TEMP_OK:-75}
+DISK_FULL=${DISK_FULL:-90}; DISK_OK=${DISK_OK:-85}
+TEMP_GRACE=${TEMP_GRACE:-120}   # seconds above TEMP_HOT before alerting
+WIFI_GRACE=${WIFI_GRACE:-300}   # seconds the Wi-Fi backup must be down before alerting
+MOUNT_GRACE=${MOUNT_GRACE:-120} # seconds a watched drive must be missing before alerting
+TS_GRACE=${TS_GRACE:-180}       # seconds Tailscale must be broken before alerting
+OFFLINE_MIN=${OFFLINE_MIN:-60}  # shorter outages are not reported
+POLL=${POLL:-2}                 # seconds between bond/power checks
+CHECK_EVERY=${CHECK_EVERY:-15}  # seconds between internet/Tailscale/temperature/drive checks
+DISK_EVERY=${DISK_EVERY:-300}   # seconds between disk-space checks
+RETRY_WAIT=${RETRY_WAIT:-10}    # seconds between delivery attempts while the outbox is stuck
+MAX_LOOPS=${MAX_LOOPS:-0}       # tests only: stop after this many rounds (0 = run forever)
+
+log() { echo "$*"; }
+when() { date -d "@$1" '+%d %b %H:%M' 2>/dev/null || date -r "$1" '+%d %b %H:%M'; }
+stamp() { date '+%d %b %H:%M:%S'; }
+dur() { # seconds -> "2h 5m" / "4m 10s" / "40s"
+    local s=$1
+    if [ "$s" -ge 3600 ]; then echo "$((s / 3600))h $((s % 3600 / 60))m"
+    elif [ "$s" -ge 60 ]; then echo "$((s / 60))m $((s % 60))s"
+    else echo "${s}s"; fi
+}
+
+# ---- find the hardware ----
+# BOND / ETH / WIFI: the first bond, its preferred (or first wired) port and its Wi-Fi port.
+# Set BOND= (empty) in the config to switch the bond checks off.
+if [ -z "${BOND+x}" ]; then
+    BOND=""
+    for d in "$SYS_NET"/*/bonding; do [ -d "$d" ] && { BOND=$(basename "$(dirname "$d")"); break; }; done
+fi
+ETH=${ETH:-}; WIFI=${WIFI:-}
+if [ -n "$BOND" ]; then
+    [ -z "$ETH" ] && ETH=$(cat "$SYS_NET/$BOND/bonding/primary" 2>/dev/null)
+    for s in $(cat "$SYS_NET/$BOND/bonding/slaves" 2>/dev/null); do
+        if [ -e "$SYS_NET/$s/wireless" ] || [ -e "$SYS_NET/$s/phy80211" ]; then
+            [ -z "$WIFI" ] && WIFI=$s
+        else
+            [ -z "$ETH" ] && ETH=$s
+        fi
+    done
+fi
+# AC_FILE / BAT_DIR: mains adapter and the system battery (not a wireless mouse's).
+AC_FILE=${AC_FILE:-}; BAT_DIR=${BAT_DIR:-}
+for p in "$POWER_DIR"/*; do
+    [ -f "$p/type" ] || continue
+    case "$(cat "$p/type")" in
+        Mains) [ -z "$AC_FILE" ] && AC_FILE=$p/online ;;
+        Battery) [ "$(cat "$p/scope" 2>/dev/null)" = Device ] || { [ -z "$BAT_DIR" ] && BAT_DIR=$p; } ;;
+    esac
+done
+[ -n "$BAT_DIR" ] || AC_FILE=""   # without a battery a power cut is just an outage
+# SHUTDOWN_PCT: where UPower powers off, so the messages tell the truth.
+if [ -z "${SHUTDOWN_PCT:-}" ]; then
+    SHUTDOWN_PCT=$(awk -F= '/^PercentageAction=/{print $2+0}' "$UPOWER_CONF" 2>/dev/null)
+    SHUTDOWN_PCT=${SHUTDOWN_PCT:-2}
+fi
+# WATCH_MOUNTS: drives that should always be mounted. Default: every fstab entry that mounts at boot,
+# except / and /boot (if those are gone, nothing runs to send the alert). Set WATCH_MOUNTS= to switch off.
+if [ -z "${WATCH_MOUNTS+x}" ]; then
+    WATCH_MOUNTS=$(awk '$1 !~ /^#/ && $2 ~ /^\// && $3 != "swap" && $4 !~ /(^|,)noauto(,|$)/ \
+                        && $2 != "/" && $2 !~ /^\/boot(\/|$)/ {print $2}' "$FSTAB" 2>/dev/null)
+fi
+TEMP_ON=0; ls $TEMP_GLOB >/dev/null 2>&1 && TEMP_ON=1
+
+# ---- outbox: queue now, deliver in order whenever ntfy is reachable ----
+OUTBOX="$STATE_DIR/outbox"
+SEEN="$STATE_DIR/last_seen"
+seq_n=0
+queue() { # title priority tags body
+    seq_n=$((seq_n + 1))
+    local f
+    f="$OUTBOX/$(date +%s)-$(printf '%06d' "$seq_n")-$$"
+    printf '%s\n%s\n%s\n%s' "$1" "$2" "$3" "$4" > "$f.tmp" && mv "$f.tmp" "$f"
+    log "queued: $1"
+    next_flush=0
+}
+next_flush=0
+flush() {
+    local f title prio tags body
+    [ "$(date +%s)" -lt "$next_flush" ] && return
+    for f in $(ls "$OUTBOX" 2>/dev/null | grep -v '\.tmp$' | sort); do
+        { read -r title; read -r prio; read -r tags; body=$(cat); } < "$OUTBOX/$f"
+        if send "$title" "$prio" "$tags" "$body"; then
+            rm -f "$OUTBOX/$f"
+            log "sent: $title"
+        else
+            next_flush=$(( $(date +%s) + RETRY_WAIT ))
+            return
+        fi
+    done
+}
+
+# ---- probes ----
+active() { [ -n "$BOND" ] && cat "$SYS_NET/$BOND/bonding/active_slave" 2>/dev/null; }
+online() { curl -fsS -m 5 -o /dev/null "$NET_URL" 2>/dev/null; }
+# Healthy = Running and no warning about the coordination server, login or relays.
+# (Self.Online flickers even when the tailnet works, so it is not used.)
+ts_problem() { # prints the problem, empty when healthy
+    $TS_STATUS_CMD 2>/dev/null | python3 -c '
+import json, re, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("tailscaled not responding"); sys.exit()
+if d.get("BackendState") != "Running":
+    print("state " + str(d.get("BackendState"))); sys.exit()
+bad = [h for h in (d.get("Health") or [])
+       if re.search(r"coordination|control|log ?in|expire|DERP|relay|network", h, re.I)]
+if bad:
+    print(bad[0])' 2>/dev/null || echo "status check failed"
+}
+# Hottest sensor in whole degrees C (sysfs reports millidegrees).
+temp_max() { cat $TEMP_GLOB 2>/dev/null | sort -n | tail -1 | awk '{print int($1/1000)}'; }
+# "up" when the Wi-Fi port is in the bond and has carrier; anything else counts as down
+# (missing file = not in the bond, e.g. another Wi-Fi profile took the card).
+wifi_state() { cat "$SYS_NET/$WIFI/bonding_slave/mii_status" 2>/dev/null || echo "not in the bond"; }
+ac_online() { [ -n "$AC_FILE" ] && cat "$AC_FILE" 2>/dev/null || echo 1; }
+bat_pct() { [ -n "$BAT_DIR" ] && cat "$BAT_DIR/capacity" 2>/dev/null || echo ""; }
+bat_left() { # rough time left on battery, from charge/current or energy/power
+    local now rate
+    now=$(cat "$BAT_DIR/charge_now" 2>/dev/null || cat "$BAT_DIR/energy_now" 2>/dev/null || echo 0)
+    rate=$(cat "$BAT_DIR/current_now" 2>/dev/null || cat "$BAT_DIR/power_now" 2>/dev/null || echo 0)
+    [ "$rate" -gt 0 ] 2>/dev/null && echo ", about $(dur $(( now * 3600 / rate ))) left" || echo ""
+}
+# (through ENVIRON, not -v: awk -v would turn the \040 that stands for a space into a real space)
+mounted() { M=$1 awk '$5 == ENVIRON["M"] {f = 1} END {exit !f}' "$MOUNTINFO" 2>/dev/null; }
+pretty() { printf '%b' "${1//\\040/ }"; }   # fstab and mountinfo write a space as \040
+
+mkdir -p "$STATE_DIR" "$OUTBOX"
+prev_seen=$(cat "$SEEN" 2>/dev/null || echo "")
+uptime_s=$(cut -d. -f1 "$UPTIME_FILE")
+boot_id=$(cat "$BOOT_ID_FILE")
+prev_boot=$(cat "$STATE_DIR/boot_id" 2>/dev/null || echo "")
+started=$(date +%s)
+last=$(active)
+ac_last=$(ac_online)
+onoff() { if [ -n "$1" ] && [ "$1" != 0 ]; then echo on; else echo off; fi; }
+bat_info=none; [ -n "$BAT_DIR" ] && bat_info="$(bat_pct)%, power off at $SHUTDOWN_PCT%"
+bond_info=none; [ -n "$BOND" ] && bond_info="$BOND (active ${last:-none}, Ethernet ${ETH:-?}, Wi-Fi ${WIFI:-none})"
+# shellcheck disable=SC2086
+log "bond: $bond_info | battery: $bat_info | Tailscale: $(onoff "$TS_STATUS_CMD") | temperature: $(onoff "$TEMP_ON")" \
+    "| drives: $(set -- $WATCH_MOUNTS; echo $#) watched | heartbeat: $(onoff "$HC_URL")"
+
+net_up=1; offline_since=""
+ts_down_since=""; ts_alerted=0
+boot_pending=1
+next_check=0; next_hc=0; next_disk=0
+batt_since=""; batt_next=""; low_warned=0; down_warned=0
+disk_alerted=" "
+gone_since=" "; gone_alerted=" "   # " /mnt/a=1700000000 " and " /mnt/a "
+hot_since=""; hot_alerted=0
+wifi_down_since=""; wifi_alerted=0
+now_link=$last
+loops=0
+
+# Started while on battery: the power cut is already under way.
+if [ "$ac_last" = 0 ]; then
+    batt_since=$started; p=$(bat_pct); batt_next=$(( (${p:-1} - 1) / 10 * 10 ))
+    queue "$HOST: running on battery" high battery \
+        "The server is on battery power ($p%$(bat_left)). It powers off cleanly at $SHUTDOWN_PCT%. ($(stamp))"
+fi
+
+while :; do
+    t=$(date +%s)
+
+    # ---- bond failover ----
+    if [ -n "$BOND" ]; then
+        now_link=$(active)
+        if [ "$now_link" != "$last" ]; then
+            log "active link: ${last:-none} -> ${now_link:-none}"
+            if [ "$now_link" = "$ETH" ]; then
+                queue "$HOST: back on Ethernet" default white_check_mark \
+                    "Ethernet ($ETH) is up again and carrying traffic. ($(stamp))"
+            elif [ -n "$now_link" ]; then
+                queue "$HOST: Ethernet down, on Wi-Fi" high warning \
+                    "Ethernet (${ETH:-wired link}) dropped. The server switched to Wi-Fi ($now_link) and is still online. ($(stamp))"
+            fi
+            last=$now_link
+        fi
+    fi
+
+    # ---- power ----
+    if [ -n "$AC_FILE" ]; then
+        ac=$(ac_online); p=$(bat_pct)
+        if [ "$ac" != "$ac_last" ]; then
+            if [ "$ac" = 0 ]; then
+                batt_since=$t; batt_next=$(( (${p:-1} - 1) / 10 * 10 )); low_warned=0; down_warned=0
+                queue "$HOST: power cut, on battery" high electric_plug,warning \
+                    "Mains power is off. Running on battery: $p%$(bat_left). You'll get an update every 10%; it powers off cleanly at $SHUTDOWN_PCT%. ($(stamp))"
+            else
+                queue "$HOST: power is back" default white_check_mark \
+                    "Mains power returned after $(dur $(( t - ${batt_since:-$t} ))) on battery. Battery at $p%, charging. ($(stamp))"
+                batt_since=""; batt_next=""; low_warned=0; down_warned=0
+            fi
+            ac_last=$ac
+        elif [ "$ac" = 0 ] && [ -n "$p" ]; then
+            if [ "$p" -le "$SHUTDOWN_PCT" ] && [ "$down_warned" = 0 ]; then
+                down_warned=1
+                queue "$HOST: powering off (battery $p%)" urgent rotating_light \
+                    "Battery reached $p%. The server is powering off cleanly after $(dur $(( t - batt_since ))) on battery. If the BIOS has a 'power on when AC returns' option it starts by itself; otherwise press the power button. You'll get a 'rebooted' alert either way. ($(stamp))"
+            elif [ "$p" -le $(( SHUTDOWN_PCT + 5 )) ] && [ "$low_warned" = 0 ]; then
+                low_warned=1; batt_next=$(( (p - 1) / 10 * 10 ))
+                queue "$HOST: battery low, powering off soon" urgent rotating_light \
+                    "Battery at $p%$(bat_left). The server powers off cleanly at $SHUTDOWN_PCT% to protect the drives. On battery for $(dur $(( t - batt_since ))). ($(stamp))"
+            elif [ "$low_warned" = 0 ] && [ -n "$batt_next" ] && [ "$p" -le "$batt_next" ]; then
+                batt_next=$(( (p - 1) / 10 * 10 ))
+                queue "$HOST: battery $p%" high battery \
+                    "Still on battery: $p%$(bat_left). Power has been out for $(dur $(( t - batt_since ))). ($(stamp))"
+            fi
+        fi
+    fi
+
+    if [ "$t" -ge "$next_check" ]; then
+        # ---- CPU temperature ----
+        c=""; [ "$TEMP_ON" = 1 ] && c=$(temp_max)
+        if [ -n "$c" ]; then
+            if [ "$c" -ge "$TEMP_HOT" ]; then
+                [ -z "$hot_since" ] && hot_since=$t && log "temperature ${c}C"
+                if [ "$hot_alerted" = 0 ] && [ $((t - hot_since)) -ge "$TEMP_GRACE" ]; then
+                    hot_alerted=1
+                    queue "$HOST: running hot (${c}C)" high fire \
+                        "CPU has been at ${TEMP_HOT}C or more for $(dur $((t - hot_since))), now ${c}C. Check the fan and airflow (dust, a closed lid, a cupboard). ($(stamp))"
+                fi
+            elif [ "$c" -lt "$TEMP_OK" ]; then
+                [ "$hot_alerted" = 1 ] && queue "$HOST: temperature normal (${c}C)" default white_check_mark \
+                    "CPU is back down to ${c}C after $(dur $((t - hot_since))) running hot. ($(stamp))"
+                hot_since=""; hot_alerted=0
+            fi
+        fi
+
+        # ---- Wi-Fi backup of the bond (only meaningful while Ethernet carries traffic) ----
+        if [ -n "$WIFI" ] && [ -n "$ETH" ]; then
+            w=$(wifi_state)
+            if [ "$w" = up ] || [ "$now_link" != "$ETH" ]; then
+                [ "$wifi_alerted" = 1 ] && [ "$w" = up ] && queue "$HOST: Wi-Fi backup is back" default white_check_mark \
+                    "The Wi-Fi backup ($WIFI) is up again after $(dur $((t - wifi_down_since))). Failover works. ($(stamp))"
+                [ "$w" = up ] && { wifi_down_since=""; wifi_alerted=0; }
+            else
+                [ -z "$wifi_down_since" ] && wifi_down_since=$t && log "Wi-Fi backup: $w"
+                if [ "$wifi_alerted" = 0 ] && [ $((t - wifi_down_since)) -ge "$WIFI_GRACE" ]; then
+                    wifi_alerted=1
+                    queue "$HOST: no Wi-Fi backup" default warning \
+                        "The Wi-Fi backup ($WIFI) has been $w for $(dur $((t - wifi_down_since))). The server is fine on Ethernet, but if Ethernet drops now it goes offline. ($(stamp))"
+                fi
+            fi
+        fi
+
+        # ---- drives that should be mounted ----
+        for m in $WATCH_MOUNTS; do
+            if mounted "$m"; then
+                if [[ "$gone_alerted" == *" $m "* ]]; then
+                    s=${gone_since#* $m=}; s=${s%% *}
+                    queue "$HOST: drive back ($(pretty "$m"))" default white_check_mark \
+                        "$(pretty "$m") is mounted again after $(dur $((t - s))). ($(stamp))"
+                fi
+                gone_alerted=${gone_alerted/ $m / }
+                case "$gone_since" in *" $m="*) s=${gone_since#* $m=}; gone_since="${gone_since%% $m=*} ${s#* }" ;; esac
+            else
+                case "$gone_since" in
+                    *" $m="*) ;;
+                    *) gone_since="$gone_since$m=$t "; log "not mounted: $m" ;;
+                esac
+                s=${gone_since#* $m=}; s=${s%% *}
+                if [[ "$gone_alerted" != *" $m "* ]] && [ $((t - s)) -ge "$MOUNT_GRACE" ]; then
+                    gone_alerted="$gone_alerted$m "
+                    queue "$HOST: drive missing ($(pretty "$m"))" high warning,floppy_disk \
+                        "Nothing has been mounted at $(pretty "$m") for $(dur $((t - s))). The drive may be unplugged, powered off or failing; check its cable and power. ($(stamp))"
+                fi
+            fi
+        done
+    fi
+
+    # ---- disk space ----
+    if [ "$t" -ge "$next_disk" ]; then
+        next_disk=$((t + DISK_EVERY))
+        while read -r pct mnt; do
+            pct=${pct%\%}
+            case "$pct" in ''|*[!0-9]*) continue ;; esac
+            if [ "$pct" -ge "$DISK_FULL" ] && [[ "$disk_alerted" != *" $mnt "* ]]; then
+                disk_alerted="$disk_alerted$mnt "
+                queue "$HOST: disk almost full" high floppy_disk \
+                    "$mnt is $pct% full. ($(stamp))"
+            elif [ "$pct" -lt "$DISK_OK" ] && [[ "$disk_alerted" == *" $mnt "* ]]; then
+                disk_alerted=${disk_alerted/ $mnt / }
+                queue "$HOST: disk space OK" default white_check_mark \
+                    "$mnt is back to $pct% full. ($(stamp))"
+            fi
+        done < <($DF_CMD 2>/dev/null | tail -n +2)
+    fi
+
+    # ---- internet, heartbeat, outage report, Tailscale ----
+    if [ "$t" -ge "$next_check" ]; then
+        next_check=$((t + CHECK_EVERY))
+        if online; then
+            echo "$t" > "$SEEN"
+            echo "$boot_id" > "$STATE_DIR/boot_id"
+            if [ -n "$HC_URL" ] && [ "$t" -ge "$next_hc" ]; then
+                next_hc=$((t + 60))
+                curl -fsS -m 10 -o /dev/null "$HC_URL" 2>/dev/null
+            fi
+
+            if [ "$boot_pending" = 1 ]; then
+                boot_pending=0
+                if [ -n "$prev_boot" ] && [ "$boot_id" != "$prev_boot" ]; then
+                    msg="The server started up at $(when $((started - uptime_s)))."
+                    [ -n "$prev_seen" ] && msg="$msg It was last online at $(when "$prev_seen") (offline for $(dur $((t - prev_seen))))."
+                    queue "$HOST: rebooted" high arrows_counterclockwise "$msg"
+                elif [ -n "$prev_seen" ] && [ $((t - prev_seen)) -ge "$OFFLINE_MIN" ]; then
+                    queue "$HOST: back online" high electric_plug \
+                        "No internet from $(when "$prev_seen") to $(when "$t") ($(dur $((t - prev_seen))))."
+                fi
+            fi
+
+            if [ "$net_up" = 0 ]; then
+                net_up=1
+                gap=$((t - offline_since))
+                log "internet back after $(dur $gap)"
+                [ "$gap" -ge "$OFFLINE_MIN" ] && queue "$HOST: back online" high electric_plug \
+                    "No internet from $(when "$offline_since") to $(when "$t") ($(dur $gap))${now_link:+. Now on $now_link}."
+                offline_since=""
+                ts_down_since=""   # give Tailscale a fresh grace period to reconnect
+            fi
+
+            if [ -n "$TS_STATUS_CMD" ]; then
+                problem=$(ts_problem)
+                if [ -z "$problem" ]; then
+                    [ "$ts_alerted" = 1 ] && queue "$HOST: Tailscale back" default white_check_mark \
+                        "Tailscale is connected again after $(dur $((t - ts_down_since))). Remote access works."
+                    ts_down_since=""; ts_alerted=0
+                else
+                    [ -z "$ts_down_since" ] && ts_down_since=$t && log "Tailscale problem: $problem"
+                    if [ "$ts_alerted" = 0 ] && [ $((t - ts_down_since)) -ge "$TS_GRACE" ]; then
+                        ts_alerted=1
+                        queue "$HOST: Tailscale down" high warning \
+                            "The server has internet but Tailscale has had a problem since $(when "$ts_down_since"): $problem. Remote access over the tailnet may not work."
+                    fi
+                fi
+            fi
+        elif [ "$net_up" = 1 ]; then
+            net_up=0
+            offline_since=$(cat "$SEEN" 2>/dev/null || echo "$t")
+            log "internet unreachable (last seen $(when "$offline_since"))"
+        fi
+    fi
+
+    [ "$net_up" = 1 ] && flush
+    loops=$((loops + 1))
+    [ "$MAX_LOOPS" -gt 0 ] && [ "$loops" -ge "$MAX_LOOPS" ] && exit 0
+    sleep "$POLL"
+done

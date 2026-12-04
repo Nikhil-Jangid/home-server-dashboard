@@ -20,10 +20,11 @@ expected='ExecStart=/usr/bin/ttyd -d 3 -m 4 -i lo -p 7681 -b /term -W -O -- /usr
 [[ "$exec_line" == "$expected" ]] || { echo "FAIL: ttyd ExecStart must be exactly: $expected" >&2; echo "  got: $exec_line" >&2; exit 1; }
 if grep -q '^EnvironmentFile=' "$unit"; then echo "FAIL: ttyd unit must not load an EnvironmentFile" >&2; exit 1; fi
 
-echo "== setup scripts"
-for f in setup.sh scripts/*.sh; do bash -n "$f"; done
+echo "== setup scripts and extras"
+extras=(extras/*/install.sh extras/alerts/server-alerts extras/alerts/smartd-ntfy extras/laptop/lid-display.sh extras/mount-guard/mount-guard)
+for f in setup.sh scripts/*.sh "${extras[@]}"; do bash -n "$f"; done
 if command -v shellcheck >/dev/null; then
-  shellcheck -S warning setup.sh scripts/*.sh
+  shellcheck -S warning setup.sh scripts/*.sh "${extras[@]}"
 else
   echo "(shellcheck not installed; syntax check only)"
 fi

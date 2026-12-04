@@ -1,0 +1,2 @@
+event=button/lid.*
+action=/usr/local/bin/lid-display.sh

@@ -199,6 +199,18 @@ To undo: `sudo nmcli con delete bond0 bond0-eth bond0-wifi`,
 `sudo nmcli con modify "Wired connection 1" connection.autoconnect yes` and
 `sudo nmcli con up "Wired connection 1"`.
 
+## Optional extras
+
+The [`extras/`](extras/README.md) folder has add-ons that `setup.sh` never installs; each one is a single
+command to turn on and `--uninstall` to remove:
+
+- **Phone alerts** through ntfy when the bond fails over, the internet or Tailscale drops, the power is cut,
+  a drive goes missing or fills up, or the CPU runs hot, plus smartd's warnings about a failing drive.
+- **A laptop as a server**: never sleeps, turns the screen off (even when the lid sensor doesn't work) and
+  powers off cleanly on low battery.
+- **Mount guard**: stops a missing USB drive from filling up your system drive.
+- **Recommended settings** for SSH, the firewall (including Docker's ports, which skip it), logs and drives.
+
 ## Updating
 
 ```sh

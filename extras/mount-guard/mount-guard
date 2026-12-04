@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# mount-guard: stop writes from landing on the system drive when a data drive is missing.
+#
+# When a drive isn't mounted, its mount folder (say /mnt/media) is an ordinary empty folder on the
+# system drive, and any app that keeps writing there (downloads, media servers, backups) quietly fills
+# the system drive instead. Locking that empty folder (chattr +i) makes those writes fail, while the
+# drive itself, once mounted on top, works normally: the lock is on the folder underneath, not the drive.
+#
+#   sudo mount-guard status [FOLDER...]   which folders are locked, and whether a drive is on them
+#   sudo mount-guard lock   [FOLDER...]   lock the folder underneath each one
+#   sudo mount-guard unlock [FOLDER...]   remove the lock
+# Without folders it uses every drive in /etc/fstab that mounts at boot, except / and /boot.
+# The drives can stay mounted: the folder underneath is reached through a private bind mount.
+set -euo pipefail
+FSTAB=${FSTAB:-/etc/fstab}
+
+die() { echo "mount-guard: $*" >&2; exit 1; }
+usage() { sed -n '2,/^set -/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit "${1:-0}"; }
+
+cmd=${1:-}; [ $# -gt 0 ] && shift
+case "$cmd" in
+    status|lock|unlock) ;;
+    -h|--help|help) usage 0 ;;
+    *) usage 2 >&2 ;;
+esac
+[ -n "${MOUNT_GUARD_TEST:-}" ] || [ "$(id -u)" = 0 ] || die "run with sudo"
+
+# Work in a private mount namespace, so the bind mounts below are never seen by anything else.
+if [ -z "${MOUNT_GUARD_INNER:-}" ] && [ -z "${MOUNT_GUARD_TEST:-}" ]; then
+    MOUNT_GUARD_INNER=1 exec unshare --mount --propagation private "$0" "$cmd" "$@"
+fi
+
+if [ $# -eq 0 ]; then
+    # shellcheck disable=SC2046
+    set -- $(awk '$1 !~ /^#/ && $2 ~ /^\// && $3 != "swap" && $4 !~ /(^|,)noauto(,|$)/ \
+                  && $2 != "/" && $2 !~ /^\/boot(\/|$)/ {print $2}' "$FSTAB")
+    [ $# -gt 0 ] || die "no drives in $FSTAB to guard; name the folders instead"
+fi
+
+TMP=$(mktemp -d)
+cleanup() { umount -q "$TMP" 2>/dev/null || true; rmdir "$TMP" 2>/dev/null || true; }
+trap cleanup EXIT
+
+rc=0
+for dir in "$@"; do
+    dir=$(printf '%b' "${dir//\\040/ }")          # fstab writes a space as \040
+    case "$dir" in /*) ;; *) echo "$dir: use a full path"; rc=1; continue ;; esac
+    dir=${dir%/}
+    [ -n "$dir" ] || { echo "/: refusing to lock the root folder"; rc=1; continue; }
+    parent=$(dirname "$dir")
+    [ -d "$parent" ] || { echo "$dir: $parent does not exist"; rc=1; continue; }
+    # The folder itself lives on the filesystem that holds its parent.
+    host=$(findmnt -n -o TARGET -T "$parent")
+    if [ "$host" = / ]; then rel=${dir#/}; else rel=${dir#"$host"/}; fi
+    # A non-recursive bind shows that filesystem without anything mounted on top of it.
+    mount --bind "$host" "$TMP"
+    under="$TMP/$rel"
+    on=""; mountpoint -q "$dir" && on=" (a drive is mounted on it)"
+    if [ ! -d "$under" ]; then
+        echo "$dir: no such folder"; rc=1
+    else
+        locked=0; lsattr -d "$under" 2>/dev/null | awk '{exit $1 !~ /i/}' && locked=1
+        case "$cmd" in
+            status)
+                if [ "$locked" = 1 ]; then echo "$dir: locked$on"; else echo "$dir: NOT locked$on"; fi ;;
+            lock)
+                if [ "$locked" = 1 ]; then echo "$dir: already locked$on"
+                elif [ -n "$(ls -A "$under")" ]; then
+                    echo "$dir: the folder underneath has files in it (written while the drive was away?)."
+                    echo "  Move them onto the drive or delete them, then run this again. Not locked."; rc=1
+                elif chattr +i "$under"; then echo "$dir: locked$on"
+                else echo "$dir: this filesystem doesn't support the lock"; rc=1; fi ;;
+            unlock)
+                if [ "$locked" = 0 ]; then echo "$dir: not locked"
+                else chattr -i "$under" && echo "$dir: unlocked"; fi ;;
+        esac
+    fi
+    umount "$TMP"
+done
+exit "$rc"
