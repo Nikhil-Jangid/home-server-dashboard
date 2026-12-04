@@ -402,7 +402,8 @@ def filter_glances(d) -> dict:
     if not isinstance(d, dict):
         return {}
     out = {}
-    for key, fields in (("cpu", ["total"]), ("mem", ["total", "used", "available"]),
+    for key, fields in (("cpu", ["total"]), ("mem", ["total", "used", "available", "free", "buffers", "cached"]),
+                        ("quicklook", ["cpu_name", "cpu_hz", "cpu_hz_current"]), ("core", ["phys", "log"]),
                         ("memswap", ["total", "percent"]), ("load", ["min1", "min5", "min15"]),
                         ("processcount", ["total", "running"])):
         if isinstance(d.get(key), dict):
@@ -414,6 +415,8 @@ def filter_glances(d) -> dict:
     if "network" in d:
         out["network"] = _items(d["network"], lambda n: _pick(
             n, ["interface_name", "bytes_recv_rate_per_sec", "bytes_sent_rate_per_sec"]))
+    if "percpu" in d:
+        out["percpu"] = _items(d["percpu"], lambda c: _pick(c, ["cpu_number", "total"]))[:256]
     if "sensors" in d:
         out["sensors"] = _items(d["sensors"], lambda s: _pick(s, ["label", "value", "unit"]))
     if "gpu" in d:
@@ -437,6 +440,106 @@ def filter_glances(d) -> dict:
             return row
         out["containers"] = _items(d["containers"], container)
     return out
+
+
+DMI_MEMORY = "/run/dash-events-dmi.txt"  # written as root by the unit's ExecStartPre (dmidecode -t 17), mode 0600
+
+
+def parse_dmi_memory(text: str) -> list[dict]:
+    """Memory slots from `dmidecode -t 17`: one entry per slot, `size_gb` None when the slot is empty.
+
+    Serial numbers, part numbers and asset tags are never read. No "Memory Device" blocks (a board
+    without SMBIOS, such as most ARM boards, or dmidecode not installed) means no slots.
+    """
+    def clean(v):
+        if not v or v.lower() in ("unknown", "not specified", "none", "<out of spec>", "other") or re.fullmatch(r"0+", v):
+            return None
+        return v[:64]
+
+    slots = []
+    for block in text.split("\n\n"):
+        if "Memory Device" not in block:
+            continue
+        f = {}
+        for line in block.splitlines():
+            k, sep, v = line.strip().partition(":")
+            if sep:
+                f[k.strip()] = v.strip()
+        m = re.match(r"^(\d+)\s*(kB|MB|GB|TB)$", f.get("Size", ""))
+        gb = int(m.group(1)) / {"kB": 1024 ** 2, "MB": 1024, "GB": 1, "TB": 1 / 1024}[m.group(2)] if m else None
+        gb = gb or None  # "0 MB" is an empty slot too
+        speed = re.match(r"^(\d+)", f.get("Configured Memory Speed", "") or f.get("Speed", ""))
+        slots.append({
+            "slot": clean(f.get("Locator")) or "Slot " + str(len(slots) + 1),
+            "size_gb": gb,
+            "type": clean(f.get("Type")) if gb else None,
+            "speed": int(speed.group(1)) if gb and speed and int(speed.group(1)) else None,
+            "form": clean(f.get("Form Factor")) if gb else None,
+        })
+    return slots[:64]
+
+
+def read_memslots(path: str = DMI_MEMORY) -> list[dict]:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return parse_dmi_memory(fh.read(512 * 1024))
+    except OSError:
+        return []
+
+
+# Same rule as www/js/api.js VIRTUAL_IF: a bond's traffic is its ports' traffic, so it is skipped too.
+VIRTUAL_IF = re.compile(r"^(lo$|docker|br-|veth|tun|tailscale|bond|gre|gretap|erspan|ip6?_vti|ip6?tnl|ip6gre|sit\d)")
+HISTORY_POINTS = 60  # the page's graphs draw 60 points
+
+
+class History:
+    """The last HISTORY_POINTS samples of what the vitals graphs draw, so a freshly opened page starts filled."""
+
+    def __init__(self, points: int = HISTORY_POINTS):
+        self.points = points
+        self.lock = threading.Lock()
+        self.rows = []
+
+    def add(self, g: dict, ts_ms: int):
+        num = lambda x: x if isinstance(x, (int, float)) and not isinstance(x, bool) else 0
+        mem = g.get("mem") or {}
+        nets = [n for n in g.get("network") or [] if not VIRTUAL_IF.match(str(n.get("interface_name", "")))]
+        row = {
+            "t": ts_ms,
+            "cpu": num((g.get("cpu") or {}).get("total")),
+            "mem": num(mem.get("used")) / num(mem.get("total")) * 100 if num(mem.get("total")) else 0,
+            "rx": sum(num(n.get("bytes_recv_rate_per_sec")) for n in nets),
+            "tx": sum(num(n.get("bytes_sent_rate_per_sec")) for n in nets),
+            "percpu": [num(c.get("total")) for c in sorted(g.get("percpu") or [], key=lambda c: num(c.get("cpu_number")))],
+        }
+        with self.lock:
+            self.rows.append(row)
+            del self.rows[:-self.points]
+
+    def snapshot(self) -> list[dict]:
+        with self.lock:
+            return list(self.rows)
+
+
+class Sampler(threading.Thread):
+    """Polls Glances every interval_s into a History, whether or not anyone has the page open."""
+
+    def __init__(self, history: History, url: str = GLANCES_URL, interval_s: float = 3, fetch=None):
+        super().__init__(daemon=True, name="sampler")
+        self.history, self.url, self.interval_s = history, url, interval_s
+        self.fetch = fetch or (lambda: json.loads(fetch_upstream(url, 4, MAX_UPSTREAM)))
+
+    def tick(self):
+        try:
+            self.history.add(filter_glances(self.fetch()), int(time.time() * 1000))
+        except (OSError, ValueError, http.client.HTTPException):
+            pass  # a missed sample just leaves a gap; the next tick tries again
+
+    def run(self):
+        while True:
+            started = time.monotonic()
+            self.tick()
+            time.sleep(max(0.5, self.interval_s - (time.monotonic() - started)))
 
 
 # ── user settings (the owner's own files; never shipped, created from config/*.example) ─────────
@@ -919,7 +1022,7 @@ class DashServer(ThreadingHTTPServer):
 def make_handler(grouper: Grouper, hub: Hub, heartbeat_s: float = 15, glances_url: str = GLANCES_URL,
                  www: str = None, allowed_hosts=(), host_discover=None, request_timeout: float = REQUEST_TIMEOUT_S,
                  glances_deadline_s: float = 4, settings=None, ports=None,
-                 bonding_dir: str = BONDING_DIR):
+                 bonding_dir: str = BONDING_DIR, history: History | None = None, memslots=()):
     www_root = os.path.realpath(www) if www else None
     hosts = HostAllowList(allowed_hosts, discover=host_discover)
 
@@ -981,6 +1084,8 @@ def make_handler(grouper: Grouper, hub: Hub, heartbeat_s: float = 15, glances_ur
                     self._stream()
                 elif path == "/api/4/all":
                     self._glances()
+                elif path == "/api/history":
+                    self._json(history.snapshot() if history else [])
                 elif path == "/api/settings":
                     self._json(settings.get() if settings else {})
                 elif path == "/api/ports":
@@ -1054,6 +1159,8 @@ def make_handler(grouper: Grouper, hub: Hub, heartbeat_s: float = 15, glances_ur
             bonds = read_bonds(bonding_dir)
             if bonds:
                 out["bond"] = bonds  # which link is carrying traffic; Glances doesn't report it
+            if memslots:
+                out["memslots"] = list(memslots)  # read once at start; RAM only changes with the power off
             self._json(out)
 
         def _stream(self):
@@ -1233,10 +1340,13 @@ def main(argv=None):
     ports = PortProbe(lambda: [t["port"] for t in settings.get()["quicklaunch"] if t["port"] and not t["container"]])
     JournalFollower(on_entry, since=args.since).start()
     Checker([m for m in args.mounts.split(",") if m], on_problem, mounts_path=HOST_MOUNTS).start()
+    history = History()
+    Sampler(history).start()
     srv = DashServer((args.host, args.port), make_handler(grouper, hub, www=args.www,
                                                                      allowed_hosts=args.allowed_host,
                                                                      host_discover=lambda: discover_names(args.allowed_host),
-                                                                     settings=settings, ports=ports))
+                                                                     settings=settings, ports=ports,
+                                                                     history=history, memslots=read_memslots()))
     srv.daemon_threads = True
     srv.serve_forever()
 

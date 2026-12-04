@@ -304,6 +304,16 @@ class UnitsTest(Harness):
         self.assertIn("--host 127.0.0.1 --port 7682", de)
         for opt in ("NoNewPrivileges=true", "ProtectSystem=strict", "ProtectHome=read-only"):
             self.assertIn(opt, de)
+        # only the dmidecode read (and its cleanup) runs as root; root writes it straight into /run, where nobody
+        # else can create files, then hands it to the service user; it never fails the start
+        root_lines = re.findall(r"(?m)^Exec\w*=\+.*$", de)
+        self.assertEqual(len(root_lines), 2)
+        pre = root_lines[0]
+        self.assertTrue(pre.startswith("ExecStartPre=+/bin/sh -c 'f=/run/dash-events-dmi.txt; rm -f \"$f\";"))
+        for part in ("umask 077", "set -C", 'chown @USER@:@USER@ "$f"', "exit 0'"):
+            self.assertIn(part, pre)
+        self.assertEqual(root_lines[1], "ExecStopPost=+/bin/rm -f /run/dash-events-dmi.txt")
+        self.assertNotIn("RuntimeDirectory", de)
         gl = read(os.path.join(UNITS, "glances-web.service"))
         self.assertIn("--bind 127.0.0.1 --port 61208", gl)
         # Glances may get the docker group, so nothing it runs or reads may be writable by the login account
@@ -504,6 +514,17 @@ class TerminalPasswordTest(Harness):
         apt = [i for i, c in enumerate(calls) if c.startswith("apt-get install")]
         self.assertTrue(apt, calls)
         self.assertLess(calls.index("systemctl mask ttyd.service"), apt[0])
+
+
+class PackagesTest(Harness):
+    def test_dmidecode_is_installed_when_missing_and_its_absence_never_stops_setup(self):
+        r = self.bash('TTYD_BIN=/bin/echo\n'
+                      'command() { if [ "$1 $2" = "-v dmidecode" ]; then return 1; fi; builtin command "$@"; }\n'
+                      'apt-get() { echo "apt-get $*" >> "$LOG"; [ "$*" != "install -y dmidecode" ]; }\n'
+                      'install_packages')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("apt-get install -y dmidecode", self.calls())
+        self.assertIn("dmidecode not available", r.stdout)
 
 
 class MainTest(Harness):

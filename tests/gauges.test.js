@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { gaugeDash, sparkPoints, drawSpark, easeStep, setGauge } from '../www/js/gauges.js';
+import { gaugeDash, sparkPoints, drawSpark, drawBars, barRects, easeStep, setGauge, zoomRange } from '../www/js/gauges.js';
 import { cssColor, ring, COLORS } from '../www/js/format.js';
 
 test('gaugeDash maps percent onto the 270° arc and clamps', () => {
@@ -115,4 +115,42 @@ test('setGauge sets the stroke as a style, since the SVG attribute cannot take v
   assert.equal(attrs.stroke, undefined);
   assert.equal(attrs['stroke-dasharray'], '120.2 320.4');
   assert.equal(num.textContent, '50.0');
+});
+
+test('zoomRange fits a low, flat line instead of the full 0-100 scale', () => {
+  const r = zoomRange([11, 12, 13, 12]);
+  assert.ok(r.min >= 0 && r.max <= 100);
+  assert.ok(r.max - r.min >= 10 && r.max - r.min < 15, 'never narrower than 10 points, and not 0-100');
+  assert.ok(r.min < 11 && r.max > 13, 'the data fits inside with headroom');
+});
+
+test('zoomRange stays inside 0-100 at the edges and handles no data', () => {
+  assert.equal(zoomRange([0, 1, 0]).min, 0);
+  assert.equal(zoomRange([99, 100]).max, 100);
+  assert.deepEqual(zoomRange([]), { min: 0, max: 100 });
+  const wide = zoomRange([5, 95]);
+  assert.ok(wide.min <= 5 && wide.max >= 95);
+});
+
+test('sparkPoints maps min to the floor and max to the top', () => {
+  const [[, yLo], [, yHi]] = sparkPoints([20, 30], 59, 38, 30, 20);
+  assert.equal(yLo, 35);
+  assert.equal(yHi, 3);
+});
+
+test('barRects gives one bar per thread across the width, clamped to 0-100 and never invisible', () => {
+  const r = barRects([0, 50, 100, NaN, 250], 100, 22);
+  assert.equal(r.length, 5);
+  assert.deepEqual(r.map(b => b.x), [0, 20, 40, 60, 80]);
+  assert.deepEqual(r.map(b => b.h), [1, 10, 20, 1, 20]);
+  assert.ok(r.every(b => b.y + b.h === 22 && b.w > 0));
+  assert.ok(barRects(Array(256).fill(50), 300, 38).every(b => b.w > 0 && b.x < 300), '256 threads still fit');
+  assert.deepEqual(barRects([], 100, 20), []);
+});
+
+test('drawBars paints one rectangle per value in its own colour', () => {
+  const fills = [];
+  const ctx = { setTransform() {}, clearRect() {}, fillRect(...a) { fills.push([this.fillStyle, ...a]); } };
+  drawBars({ clientWidth: 40, clientHeight: 20, width: 0, height: 0, getContext: () => ctx }, [10, 90], { colorOf: p => (p > 50 ? '#f00' : '#0f0') });
+  assert.deepEqual(fills.map(f => f[0]), ['#0f0', '#f00']);
 });

@@ -40,11 +40,11 @@ test('storage lists real filesystems, root first, equal sizes by path, without p
   assert.equal(v.pool, undefined);
 });
 
-test('storage puts the OS drive first and tagged, then the rest from largest to smallest', () => {
+test('storage puts the OS drive first and tagged, then the rest from fullest to emptiest', () => {
   const G = 2 ** 30;
-  const F = (mnt_point, size) => ({ mnt_point, device_name: '/dev/' + mnt_point.replace(/\W/g, ''), fs_type: 'ext4', size: size * G, used: G, free: (size - 1) * G });
-  const v = parseGlances({ fs: [F('/mnt/small', 120), F('/mnt/big', 2000), F('/', 30), F('/mnt/mid', 500)] });
-  assert.deepEqual(v.fsList.map(f => f.mnt), ['/', '/mnt/big', '/mnt/mid', '/mnt/small']);
+  const F = (mnt_point, size, pct) => ({ mnt_point, device_name: '/dev/' + mnt_point.replace(/\W/g, ''), fs_type: 'ext4', size: size * G, used: size * G * pct / 100, free: size * G * (100 - pct) / 100, percent: pct });
+  const v = parseGlances({ fs: [F('/mnt/small', 120, 80), F('/mnt/big', 2000, 10), F('/', 30, 1), F('/mnt/mid', 500, 45)] });
+  assert.deepEqual(v.fsList.map(f => f.mnt), ['/', '/mnt/small', '/mnt/mid', '/mnt/big']);
   assert.deepEqual(v.fsList.map(f => f.os), [true, false, false, false]);
 });
 
@@ -252,4 +252,24 @@ test('links without bond data fall back to plain names', () => {
   const v = parseGlances({ network: [{ interface_name: 'enp0s25' }], bond: 'junk' });
   assert.deepEqual(v.links, [{ name: 'enp0s25', state: null, bond: null }]);
   assert.deepEqual(parseGlances({}).links, []);
+});
+
+test('parseGlances reads cores, threads and the current clock, and per-thread load in thread order', () => {
+  const v = parseGlances({ quicklook: { cpu_name: 'Demo CPU', cpu_hz_current: 2.8e9 }, core: { phys: 2, log: 4 },
+    percpu: [{ cpu_number: 1, total: 20 }, { cpu_number: 0, total: 10 }] });
+  assert.deepEqual(v.cpuInfo, { ghz: 2.8, cores: 2, threads: 4 });
+  assert.deepEqual(v.percpu, [10, 20]);
+  const none = parseGlances({});
+  assert.deepEqual(none.cpuInfo, { ghz: null, cores: null, threads: null });
+  assert.deepEqual(none.percpu, []);
+});
+
+test('parseGlances reads cache, buffers and memory slots, and tolerates boards without slot data', () => {
+  const v = parseGlances({ mem: { total: 8, used: 4, available: 3, cached: 2, buffers: 1 },
+    memslots: [{ slot: 'DIMM A', size_gb: 8, type: 'DDR4', speed: 2400, form: 'SODIMM' }, { slot: 'DIMM B', size_gb: null }, 'junk'] });
+  assert.deepEqual([v.mem.cached, v.mem.buffers], [2, 1]);
+  assert.deepEqual(v.memslots, [{ slot: 'DIMM A', gb: 8, type: 'DDR4', speed: 2400, form: 'SODIMM' },
+    { slot: 'DIMM B', gb: null, type: null, speed: null, form: null }]);
+  assert.deepEqual(parseGlances({ mem: { total: 1 } }).memslots, []);
+  assert.equal(parseGlances({ mem: { total: 1 } }).mem.cached, null);
 });

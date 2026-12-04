@@ -25,7 +25,8 @@ tiles that open the web apps you run, and a web terminal into your own account. 
 - Port 80 free (see above).
 - Optional: Docker (containers and Quick Launch tiles), Tailscale (encrypted access from anywhere).
 
-Setup installs what it needs from your distribution (Caddy, ttyd, pipx), plus Glances 4.5.8 with pipx.
+Setup installs what it needs from your distribution (Caddy, ttyd, pipx, and dmidecode for the Memory card's
+slot details), plus Glances 4.5.8 with pipx.
 Nothing is downloaded at runtime and nothing phones home.
 
 ## Install
@@ -117,8 +118,8 @@ source = my-app
 pattern = retrying in \d+s
 ```
 
-Theme, error filters and the Quick Launch order (drag the tiles) are set in the page itself. The order is
-remembered per browser.
+Theme, error filters, the Quick Launch order (drag the tiles) and the drive the Storage card shows are set in
+the page itself. The order and the drive are remembered per browser.
 
 ## Optional: Ethernet with Wi-Fi as a backup
 
@@ -245,7 +246,10 @@ Serve settings on the server). Setup masks the ttyd package's own `ttyd.service`
 - **Caddy** on port 80 serves everything and checks the Host name before it lets anything reach the terminal.
 - **dash-events** (Python, standard library only, 127.0.0.1:7682) serves the page, reads your three files,
   streams the journal's warnings and errors, and passes system stats through from Glances, plus which link
-  of a network bond is active (from `/proc/net/bonding`, which Glances doesn't report).
+  of a network bond is active (from `/proc/net/bonding`, which Glances doesn't report). It keeps the last few
+  minutes of samples so the graphs open already filled, and reads the memory slots once per start with
+  `dmidecode` (as root, before it drops to your account; serial numbers are never read). Boards without that
+  data, such as most ARM boards, just show no slot details.
 - **Glances** (127.0.0.1:61208) collects CPU, memory, drives, network, sensors, GPU and Docker stats. It runs
   as its own system user (`hsd-glances`) from a root-owned install in `/opt/home-server-dashboard`, because it is
   the only part that may read Docker.

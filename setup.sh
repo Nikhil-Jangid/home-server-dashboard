@@ -166,6 +166,12 @@ install_packages() {
     DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}" </dev/null \
       || abort "could not install ${missing[*]}. On Ubuntu they come from the 'universe' repository: sudo add-apt-repository universe, then run setup again."
   fi
+  if ! command -v dmidecode >/dev/null 2>&1; then
+    # Optional: memory slot details on the Memory card. Not every board has them (most ARM boards don't).
+    [ "${#missing[@]}" -gt 0 ] || apt-get update -qq </dev/null || true
+    DEBIAN_FRONTEND=noninteractive apt-get install -y dmidecode </dev/null >/dev/null 2>&1 \
+      || echo "dmidecode not available: the Memory card shows no slot details."
+  fi
   [ -x "$TTYD_BIN" ] || abort "$TTYD_BIN not found after installing ttyd."
   local ver
   ver="$("$TTYD_BIN" --version 2>&1 || true)"

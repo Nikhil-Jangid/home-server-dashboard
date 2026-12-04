@@ -33,13 +33,13 @@ function parseFs(f) {
   };
 }
 
-/** Real filesystems only, each mount once, "/" first then by mount path. */
+/** Real filesystems only, each mount once, "/" first. */
 function storageList(fs) {
   const seen = new Set();
   return fs.filter(f => !PSEUDO_MNT.test(f.mnt) && !PSEUDO_FS.has(f.type) && !seen.has(f.mnt) && seen.add(f.mnt))
     .map(f => ({ ...f, os: f.mnt === '/' }))
-    // the OS drive first, then largest to smallest; equal sizes by mount point so the order never flickers
-    .sort((a, b) => (b.os - a.os) || (b.size - a.size) || (a.mnt < b.mnt ? -1 : a.mnt > b.mnt ? 1 : 0));
+    // the OS drive first, then fullest to emptiest (percent used); ties by mount point so the order never flickers
+    .sort((a, b) => (b.os - a.os) || (b.pct - a.pct) || (a.mnt < b.mnt ? -1 : a.mnt > b.mnt ? 1 : 0));
 }
 
 /** Used/size across distinct devices, so a bind mount of the same disk is counted once. */
@@ -80,8 +80,25 @@ export function parseGlances(d) {
 
   return {
     cpu: num(d.cpu?.total),
+    // cores, threads and the current clock, when Glances reports them (the model name comes from /api/settings)
+    cpuInfo: {
+      ghz: num(d.quicklook?.cpu_hz_current) > 0 ? num(d.quicklook.cpu_hz_current) / 1e9 : null,
+      cores: num(d.core?.phys) > 0 ? num(d.core.phys) : null,
+      threads: num(d.core?.log) > 0 ? num(d.core.log) : null
+    },
+    // per-thread load in thread order (Glances does not promise the order)
+    percpu: arr(d.percpu).slice().sort((a, b) => num(a.cpu_number) - num(b.cpu_number)).map(c => num(c.total)),
     memPct,
-    mem: { used: num(mem.used), total: num(mem.total), available: mem.available != null ? num(mem.available) : null },
+    mem: {
+      used: num(mem.used), total: num(mem.total), available: mem.available != null ? num(mem.available) : null,
+      cached: mem.cached != null ? num(mem.cached) : null, buffers: mem.buffers != null ? num(mem.buffers) : null
+    },
+    // from dmidecode via dash-events; empty when the board reports none (most ARM boards, some VMs)
+    memslots: arr(d.memslots).map(m => ({
+      slot: String(m.slot || 'Slot'), gb: Number.isFinite(m.size_gb) && m.size_gb > 0 ? m.size_gb : null,
+      type: m.type ? String(m.type) : null, speed: Number.isFinite(m.speed) && m.speed > 0 ? m.speed : null,
+      form: m.form ? String(m.form) : null
+    })),
     swapPct: d.memswap && d.memswap.total ? num(d.memswap.percent) : null,
     load: d.load ? [num(d.load.min1), num(d.load.min5), num(d.load.min15)] : null,
     proc: d.processcount ? { total: num(d.processcount.total), running: num(d.processcount.running) } : null,
