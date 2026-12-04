@@ -1074,7 +1074,8 @@ SAMPLE = {
 
 
 ALLOWED = {
-    "cpu": {"total"}, "mem": {"total", "used", "available"}, "memswap": {"total", "percent"},
+    "cpu": {"total"}, "mem": {"total", "used", "available", "free", "buffers", "cached"}, "memswap": {"total", "percent"},
+    "quicklook": {"cpu_name", "cpu_hz", "cpu_hz_current"}, "core": {"phys", "log"}, "percpu": {"cpu_number", "total"},
     "load": {"min1", "min5", "min15"}, "processcount": {"total", "running"},
     "fs": {"mnt_point", "device_name", "fs_type", "size", "used", "free", "percent"},
     "gpu": {"name", "proc", "mem", "temperature"},
@@ -1113,7 +1114,7 @@ class FilterGlancesTest(unittest.TestCase):
     def test_keeps_exactly_the_allow_list(self):
         self.assertEqual(de.filter_glances(SAMPLE), {
             "cpu": {"total": 12.5},
-            "mem": {"total": 8, "used": 4, "available": 3},
+            "mem": {"total": 8, "used": 4, "available": 3, "buffers": 1},
             "memswap": {"total": 2, "percent": 10},
             "load": {"min1": 1, "min5": 2, "min15": 3},
             "processcount": {"total": 200, "running": 2},
@@ -1323,6 +1324,38 @@ class GlancesProxyTest(unittest.TestCase):
                                           "ports": [{"name": "enp3s0", "up": True}, {"name": "wlp2s0", "up": True}]}])
         port = self._serve(de.make_handler(de.Grouper(), de.Hub(), glances_url=url, bonding_dir="/nonexistent"))
         self.assertNotIn("bond", self._get(port)[2])
+
+    def test_attaches_memory_slots_only_when_there_are_some(self):
+        class Upstream(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                body = json.dumps(SAMPLE).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        url = f"http://127.0.0.1:{self._serve(Upstream)}/api/4/all"
+        slots = de.parse_dmi_memory(DMI_TWO_SLOTS_ONE_EMPTY)
+        port = self._serve(de.make_handler(de.Grouper(), de.Hub(), glances_url=url, memslots=slots))
+        self.assertEqual(self._get(port)[2]["memslots"], slots)
+        port = self._serve(de.make_handler(de.Grouper(), de.Hub(), glances_url=url, memslots=[]))
+        self.assertNotIn("memslots", self._get(port)[2])
+
+    def test_history_is_served(self):
+        h = de.History()
+        h.add(HistoryTest.G, 1000)
+        port = self._serve(de.make_handler(de.Grouper(), de.Hub(), history=h))
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        c.request("GET", "/api/history")
+        r = c.getresponse()
+        self.assertEqual((r.status, json.loads(r.read())[0]["cpu"]), (200, 12.5))
+        port = self._serve(de.make_handler(de.Grouper(), de.Hub()))
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        c.request("GET", "/api/history")
+        self.assertEqual(json.loads(c.getresponse().read()), [])
 
     def test_upstream_down_is_502(self):
         port = self._serve(de.make_handler(de.Grouper(), de.Hub(), glances_url="http://127.0.0.1:9/api/4/all"))
@@ -1658,3 +1691,103 @@ class SettingsEndpointTest(unittest.TestCase):
         b = de.parse_args([])
         self.assertTrue(b.config_dir.endswith(os.path.join(".config", "home-server-dashboard")))
         self.assertTrue(b.version_file.endswith("VERSION"))
+
+
+DMI_TWO_SLOTS_ONE_EMPTY = """# dmidecode 3.5
+Handle 0x0040, DMI type 17, 40 bytes
+Memory Device
+\tSize: 8 GB
+\tForm Factor: SODIMM
+\tLocator: DIMM A
+\tType: DDR4
+\tSpeed: 2400 MT/s
+\tManufacturer: Example Memory Co
+\tSerial Number: 0000DEMO
+\tPart Number: DEMO-PART-1
+\tConfigured Memory Speed: 2133 MT/s
+
+Handle 0x0041, DMI type 17, 40 bytes
+Memory Device
+\tSize: No Module Installed
+\tForm Factor: Unknown
+\tLocator: DIMM B
+\tType: Unknown
+\tSpeed: Unknown
+\tManufacturer: Not Specified
+"""
+
+
+class MemSlotsTest(unittest.TestCase):
+    def test_filled_and_empty_slots(self):
+        a, b = de.parse_dmi_memory(DMI_TWO_SLOTS_ONE_EMPTY)
+        self.assertEqual(a, {"slot": "DIMM A", "size_gb": 8, "type": "DDR4", "speed": 2133, "form": "SODIMM"})
+        self.assertEqual(b, {"slot": "DIMM B", "size_gb": None, "type": None, "speed": None, "form": None})
+
+    def test_serials_part_numbers_and_makers_never_leave_the_parser(self):
+        out = json.dumps(de.parse_dmi_memory(DMI_TWO_SLOTS_ONE_EMPTY))
+        for needle in ("0000DEMO", "DEMO-PART-1", "Example Memory Co"):
+            self.assertNotIn(needle, out)
+
+    def test_mb_sizes_and_a_virtual_machine(self):
+        (s,) = de.parse_dmi_memory("Memory Device\n\tSize: 4096 MB\n\tLocator: DIMM 0\n\tType: RAM\n\tSpeed: Unknown\n")
+        self.assertEqual((s["size_gb"], s["type"], s["speed"]), (4, "RAM", None))
+
+    def test_no_smbios_or_no_file_is_no_slots(self):
+        self.assertEqual(de.parse_dmi_memory("# dmidecode 3.5\n# No SMBIOS nor DMI entry point found, sorry.\n"), [])
+        self.assertEqual(de.parse_dmi_memory(""), [])
+        self.assertEqual(de.read_memslots("/nonexistent/dmi.txt"), [])
+
+    def test_unlabelled_slots_are_numbered(self):
+        a, b = de.parse_dmi_memory("Memory Device\n\tSize: 2 GB\n\nMemory Device\n\tSize: 0 MB\n")
+        self.assertEqual((a["slot"], a["size_gb"], b["slot"], b["size_gb"]), ("Slot 1", 2, "Slot 2", None))
+
+
+class HistoryTest(unittest.TestCase):
+    G = {"cpu": {"total": 12.5}, "mem": {"total": 200, "used": 50},
+         "network": [{"interface_name": "eth0", "bytes_recv_rate_per_sec": 100, "bytes_sent_rate_per_sec": 10},
+                     {"interface_name": "bond0", "bytes_recv_rate_per_sec": 100, "bytes_sent_rate_per_sec": 10},
+                     {"interface_name": "docker0", "bytes_recv_rate_per_sec": 999, "bytes_sent_rate_per_sec": 999}],
+         "percpu": [{"cpu_number": 1, "total": 20}, {"cpu_number": 0, "total": 10}]}
+
+    def test_row_matches_what_the_graphs_draw(self):
+        h = de.History()
+        h.add(self.G, 1000)
+        self.assertEqual(h.snapshot(), [{"t": 1000, "cpu": 12.5, "mem": 25.0, "rx": 100, "tx": 10, "percpu": [10, 20]}])
+
+    def test_keeps_only_the_last_points(self):
+        h = de.History(points=3)
+        for i in range(5):
+            h.add(self.G, i)
+        self.assertEqual([r["t"] for r in h.snapshot()], [2, 3, 4])
+
+    def test_missing_fields_are_zero(self):
+        h = de.History()
+        h.add({}, 1)
+        self.assertEqual(h.snapshot(), [{"t": 1, "cpu": 0, "mem": 0, "rx": 0, "tx": 0, "percpu": []}])
+
+    def test_sampler_skips_a_failed_fetch(self):
+        h = de.History()
+
+        def boom():
+            raise OSError("glances down")
+        de.Sampler(h, fetch=boom).tick()
+        self.assertEqual(h.snapshot(), [])
+        de.Sampler(h, fetch=lambda: self.G).tick()
+        self.assertEqual(len(h.snapshot()), 1)
+
+    def test_js_and_python_skip_the_same_interfaces(self):
+        with open(os.path.join(os.path.dirname(__file__), "..", "www", "js", "api.js"), encoding="utf-8") as f:
+            js = f.read()
+        self.assertIn("const VIRTUAL_IF = /" + de.VIRTUAL_IF.pattern + "/;", js)
+
+
+class FilterVitalsTest(unittest.TestCase):
+    def test_cpu_name_cores_and_per_thread_load_pass(self):
+        out = de.filter_glances({"quicklook": {"cpu_name": "Demo CPU @ 2.00GHz", "cpu_hz_current": 2.8e9, "percpu": [1]},
+                                 "core": {"phys": 2, "log": 4},
+                                 "percpu": [{"cpu_number": 0, "total": 14.1, "user": 9, "key": "cpu_number"}],
+                                 "mem": {"total": 1, "used": 1, "available": 0, "cached": 5, "buffers": 2, "free": 3, "shared": 4}})
+        self.assertEqual(out["quicklook"], {"cpu_name": "Demo CPU @ 2.00GHz", "cpu_hz_current": 2.8e9})
+        self.assertEqual(out["core"], {"phys": 2, "log": 4})
+        self.assertEqual(out["percpu"], [{"cpu_number": 0, "total": 14.1}])
+        self.assertEqual(out["mem"], {"total": 1, "used": 1, "available": 0, "free": 3, "buffers": 2, "cached": 5})

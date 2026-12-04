@@ -54,9 +54,13 @@
           <svg viewBox="0 0 120 120"><circle class="track" cx="60" cy="60" r="51" stroke-dasharray="240.3 320.4"/><circle class="value" cx="60" cy="60" r="51" stroke-dasharray="0 320.4"/></svg>
           <div class="gauge-center"><span class="gauge-num mono">—</span><span class="gauge-unit mono">PERCENT</span></div>
         </div>
-        <div class="vital-info"><div id="cpu-label" class="info"></div><div id="cpu-load" class="mono xs faint"></div></div>
+        <div class="vital-info"><div id="cpu-label" class="info"></div><div id="cpu-meta" class="mono xs faint"></div><div id="cpu-load" class="mono xs faint"></div><button id="cpu-detail" class="swap-btn mono" type="button" aria-pressed="false" title="Show each CPU thread" hidden>cores</button></div>
       </div>
-      <canvas id="cpu-spark" class="spark"></canvas>
+      <div class="vital-swap">
+        <canvas id="cpu-spark" class="spark"></canvas>
+        <div id="cpu-cores" class="cores" hidden></div>
+        <canvas id="cpu-bars" class="cpu-bars" role="img" hidden></canvas>
+      </div>
       <div class="stale mono"></div>
     </div>
 
@@ -67,14 +71,17 @@
           <svg viewBox="0 0 120 120"><circle class="track" cx="60" cy="60" r="51" stroke-dasharray="240.3 320.4"/><circle class="value" cx="60" cy="60" r="51" stroke-dasharray="0 320.4"/></svg>
           <div class="gauge-center"><span class="gauge-num mono">—</span><span class="gauge-unit mono">PERCENT</span></div>
         </div>
-        <div class="vital-info"><div id="mem-sub" class="mono sm strong"></div><div id="mem-free" class="mono xs faint"></div></div>
+        <div class="vital-info"><div id="mem-sub" class="mono sm strong"></div><div id="mem-free" class="mono xs faint"></div><div id="mem-cache" class="mono xs faint"></div><button id="mem-detail" class="swap-btn mono" type="button" aria-pressed="false" title="Show the memory slots" hidden>slots</button></div>
       </div>
-      <canvas id="mem-spark" class="spark"></canvas>
+      <div class="vital-swap">
+        <canvas id="mem-spark" class="spark"></canvas>
+        <div id="mem-slots" class="slots" hidden></div>
+      </div>
       <div class="stale mono"></div>
     </div>
 
     <div class="card vital">
-      <div class="vital-head"><span class="label-lg">Storage</span><span class="mono xs faint">all drives</span></div>
+      <div class="vital-head"><span class="label-lg">Storage</span><div class="pick"><button id="stor-pick" class="pick-btn mono" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="Drive shown on this card"><span id="stor-pick-label" class="pick-label">all drives</span></button><ul id="stor-pick-list" class="pick-list" role="listbox" aria-label="Drives" tabindex="-1" hidden></ul></div></div>
       <div class="vital-row">
         <div id="stor-gauge" class="gauge">
           <svg viewBox="0 0 120 120"><circle class="track" cx="60" cy="60" r="51" stroke-dasharray="240.3 320.4"/><circle class="value" cx="60" cy="60" r="51" stroke-dasharray="0 320.4"/></svg>
@@ -86,7 +93,7 @@
       <div class="stale mono"></div>
     </div>
 
-    <div class="card vital">
+    <div class="card vital vital-net">
       <div class="vital-head"><span class="label-lg">Network</span><span id="net-ifaces" class="mono xs faint"></span></div>
       <div class="net-rows">
         <div class="net-row">

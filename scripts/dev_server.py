@@ -5,7 +5,7 @@
     python3 -I scripts/dev_server.py          # then open http://127.0.0.1:8080
 
 Like Tailscale Serve + dash-events in production:
-  /api/4/all, /api/units, /events/* -> the tunnelled dash-events on 127.0.0.1:7682
+  /api/4/all, /api/units, /api/history, /events/* -> the tunnelled dash-events on 127.0.0.1:7682
   /term/token, /term/ws     -> the tunnelled ttyd on 127.0.0.1:7681 (WebSocket upgrade relayed)
   everything else           -> local www/, served by dash-events' own static handler, so the
                                headers, path containment, MIME allow-list and Host check match prod.
@@ -46,7 +46,7 @@ def make_dev_handler(www=WWW, events_port=EVENTS_PORT, term_port=TERM_PORT):
     base = de.make_handler(de.Grouper(), de.Hub(), www=str(www))
 
     def route(path):
-        if path in ("/api/4/all", "/api/units") or path.startswith("/events/"):
+        if path in ("/api/4/all", "/api/units", "/api/history") or path.startswith("/events/"):
             return events_port
         if path in ("/term/token", "/term/ws"):
             return term_port

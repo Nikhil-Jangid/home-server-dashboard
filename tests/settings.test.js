@@ -35,11 +35,11 @@ test('main.js clears stale settings before mounting the errors panel', () => {
   assert.ok(clear < main.indexOf('mountEvents('), 'before mountEvents');
 });
 
-test('ORDER_KEY is the only key the frontend writes', () => {
+test('the tile order and the Storage card drive are the only keys the frontend writes', () => {
   const dir = new URL('../www/js/', import.meta.url);
   for (const f of ['main.js', 'themes.js', 'events.js', 'quicklaunch.js', 'quicklaunch-view.js', 'terminal.js']) {
     const src = readFileSync(new URL(f, dir), 'utf8');
     const writes = [...src.matchAll(/setItem\(([^,]+),/g)].map(m => m[1].trim());
-    assert.ok(writes.every(k => k === 'ORDER_KEY'), `${f}: ${writes}`);
+    assert.ok(writes.every(k => k === 'ORDER_KEY' || k === 'STOR_PICK_KEY'), `${f}: ${writes}`);
   }
 });

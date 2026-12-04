@@ -7,7 +7,8 @@ import { containerRows, isUp } from './containers.js';
 import { ORDER_KEY, buildTiles, parseOrder, applyOrder } from './quicklaunch.js';
 import { mountReorder, flip, prefersReducedMotion, createTile, updateTile, deferWhile, createAnnouncer } from './quicklaunch-view.js';
 import { h, setChildren, setText, reconcileKeyed, onLongPress } from './dom.js';
-import { setGauge, drawSpark, easeStep } from './gauges.js';
+import { setGauge, drawSpark, drawBars, easeStep, zoomRange } from './gauges.js';
+import { STOR_PICK_KEY, pickDrive, slotBoxes, coreLayout } from './vitals.js';
 import { applyTheme, nextTheme, parseTheme, themeName, themeLabel, themeTitle, syncThemeColor } from './themes.js';
 import { mountTerminal } from './terminal.js';
 import { mountEvents, backoffDelay } from './events.js';
@@ -21,27 +22,55 @@ const clampPct = p => Math.max(0, Math.min(100, p));
 const state = {
   ok: false, lastOkAt: null, err: null, view: null,
   filter: '', sortKey: 'name', sortDir: 1, shell: 'connecting',
-  hist: { cpu: [], mem: [], rx: [], tx: [] },
+  hist: { cpu: [], mem: [], rx: [], tx: [], percpu: [] },
   disp: { cpu: 0, mem: 0, stor: 0, rx: 0, tx: 0 },
   tgt: { cpu: 0, mem: 0, stor: 0, rx: 0, tx: 0 },
   started: false,
-  settings: null, ports: null, order: loadOrder()
+  settings: null, ports: null, order: loadOrder(), storPick: loadStorPick()
 };
+function loadStorPick() {
+  try { return localStorage.getItem(STOR_PICK_KEY) || null; } catch { return null; }
+}
 function loadOrder() {
   try { return parseOrder(localStorage.getItem(ORDER_KEY)); } catch { return []; }
 }
 const tracker = createAlertTracker();
 const push = (a, x) => { a.push(x); if (a.length > 60) a.shift(); };
+function pushPercpu(loads) {
+  const h = state.hist.percpu;
+  if (h.length !== loads.length) h.length = 0; // thread count changed (or first sample): start the per-thread lines over
+  loads.forEach((x, i) => push(h[i] ||= [], x));
+}
+// The Storage card's percent: the chosen drive, or all drives together.
+const storTarget = v => { const d = pickDrive(v.fsList, state.storPick); return d ? d.pct : v.storPct ?? 0; };
+
+// dash-events keeps the last 60 samples, so a freshly opened (or re-shown) page starts with full graphs.
+async function loadHistory() {
+  try {
+    const res = await fetch('/api/history', { cache: 'no-store' });
+    if (!res.ok) return;
+    const rows = await res.json();
+    if (!Array.isArray(rows) || !rows.length) return;
+    const fin = x => (Number.isFinite(x) ? x : 0);
+    const h = state.hist;
+    h.cpu = rows.map(r => fin(r.cpu)); h.mem = rows.map(r => fin(r.mem));
+    h.rx = rows.map(r => fin(r.rx)); h.tx = rows.map(r => fin(r.tx));
+    const threads = Math.max(0, ...rows.map(r => (Array.isArray(r.percpu) ? r.percpu.length : 0)));
+    h.percpu = Array.from({ length: threads }, (_, i) => rows.map(r => fin(r.percpu?.[i])));
+    markDirty();
+  } catch { /* no history yet: the graphs fill as samples arrive */ }
+}
 
 // ── data ───────────────────────────────────────────────────────────────
 function ingest(raw) {
   const v = parseGlances(raw);
   const now = Date.now();
   Object.assign(state, { view: v, ok: true, lastOkAt: now, err: null });
-  Object.assign(state.tgt, { cpu: v.cpu, mem: v.memPct, stor: v.storPct ?? 0, rx: v.rx, tx: v.tx });
+  Object.assign(state.tgt, { cpu: v.cpu, mem: v.memPct, stor: storTarget(v), rx: v.rx, tx: v.tx });
   if (!state.started) { Object.assign(state.disp, state.tgt); state.started = true; }
   push(state.hist.cpu, v.cpu); push(state.hist.mem, v.memPct);
   push(state.hist.rx, v.rx); push(state.hist.tx, v.tx);
+  pushPercpu(v.percpu);
   trackCpu(tracker, v.cpu, now);
   renderSlow();
   markDirty();
@@ -90,6 +119,107 @@ function renderHeader() {
   $('api-banner-detail').textContent = err ? (ERR_TEXT[err.kind] || (e => e.message))(err) : '';
 }
 
+// Storage card drive picker (a themed listbox): "all drives" first, then every drive. The list is rebuilt
+// only when the drives or their fullness change, and never while it is open, so it isn't reset under the pointer.
+let shownPick = null;
+function pickRows(v) {
+  const all = { mnt: '', label: 'all drives', pct: v && v.storPct != null ? v.storPct : null, os: false };
+  return [all, ...(v ? v.fsList.map(f => ({ mnt: f.mnt, label: f.mnt, pct: f.pct, os: f.os })) : [])];
+}
+function renderStorPick(v, drive) {
+  const btn = $('stor-pick'), list = $('stor-pick-list');
+  setText($('stor-pick-label'), drive ? drive.mnt : 'all drives');
+  btn.disabled = !v || v.fsList.length < 2; // one drive: "all drives" is that drive, nothing to choose
+  if (!list.hidden) return;
+  const rows = pickRows(v), sel = drive ? drive.mnt : '';
+  const key = rows.map(r => r.mnt + ':' + (r.pct == null ? '' : r.pct.toFixed(0))).join('\n') + '|' + sel;
+  if (key === shownPick) return;
+  shownPick = key;
+  setChildren(list, rows.map((r, i) => h('li', {
+    class: 'pick-opt', role: 'option', id: 'stor-pick-' + i, dataset: { mnt: r.mnt },
+    'aria-selected': r.mnt === sel ? 'true' : 'false'
+  }, h('span', null, r.label), r.os ? h('span', { class: 'pick-opt-tag' }, 'OS') : null,
+  h('span', { class: 'pick-opt-pct' }, r.pct == null ? '' : r.pct.toFixed(0) + '%'))));
+}
+function pickOptions() { return [...$('stor-pick-list').children]; }
+function setActive(li) {
+  for (const o of pickOptions()) o.classList.toggle('active', o === li);
+  if (li) { $('stor-pick-list').setAttribute('aria-activedescendant', li.id); li.scrollIntoView({ block: 'nearest' }); }
+}
+function openPick() {
+  const list = $('stor-pick-list');
+  if (!pickOptions().length || $('stor-pick').disabled) return;
+  list.hidden = false;
+  $('stor-pick').setAttribute('aria-expanded', 'true');
+  setActive(pickOptions().find(o => o.getAttribute('aria-selected') === 'true') || pickOptions()[0]);
+  list.focus();
+}
+function closePick(focusButton) {
+  const list = $('stor-pick-list');
+  if (list.hidden) return;
+  list.hidden = true;
+  $('stor-pick').setAttribute('aria-expanded', 'false');
+  if (focusButton) $('stor-pick').focus();
+  shownPick = null; // refresh the list (fullness, selection) on the next render
+  renderVitalText();
+}
+function choosePick(mnt) {
+  state.storPick = mnt || null;
+  try {
+    if (mnt) localStorage.setItem(STOR_PICK_KEY, mnt); else localStorage.removeItem(STOR_PICK_KEY);
+  } catch { /* storage blocked: kept for this visit only */ }
+  closePick(true);
+  if (state.view) { state.tgt.stor = storTarget(state.view); markDirty(); }
+  renderVitalText();
+}
+
+// The graph and its detail view swap in place (same height), so the vitals cards keep their shape.
+const DETAIL = {
+  cpu: { el: () => (coreMode === 'bars' ? 'cpu-bars' : 'cpu-cores'), graph: 'cpu-spark', on: 'total', off: 'cores', tip: ['Show each CPU thread', 'Show the total graph'] },
+  mem: { el: () => 'mem-slots', graph: 'mem-spark', on: 'graph', off: 'slots', tip: ['Show the memory slots', 'Show the usage graph'] }
+};
+function showDetail(k, on) {
+  const d = DETAIL[k], btn = $(k + '-detail');
+  if (k === 'cpu') { $('cpu-cores').hidden = true; $('cpu-bars').hidden = true; }
+  $(d.el()).hidden = !on; $(d.graph).hidden = on;
+  btn.setAttribute('aria-pressed', String(on));
+  btn.textContent = on ? d.on : d.off;
+  btn.title = d.tip[on ? 1 : 0];
+  markDirty();
+}
+// Memory slots as boxes: a filled slot shows its module, an empty one says so.
+let shownSlots = null;
+function renderSlots(slots) {
+  const boxes = slotBoxes(slots);
+  const key = JSON.stringify(boxes);
+  if (key === shownSlots) return;
+  shownSlots = key;
+  $('mem-detail').hidden = !boxes.length; // nothing to switch to without dmidecode data
+  if (!boxes.length) showDetail('mem', false);
+  setChildren($('mem-slots'), boxes.map(b => h('div', { class: b.empty ? 'slot slot-empty' : 'slot', title: b.title },
+    h('span', { class: 'slot-top' }, h('span', { class: 'slot-name' }, b.name), b.speed ? h('span', { class: 'slot-speed' }, b.speed + ' MT/s') : null),
+    h('span', { class: 'slot-size' }, b.text))));
+}
+
+// One small live graph per CPU thread, or one bar per thread on CPUs with many; built once per thread count.
+let coreCells = [], coreMode = 'none';
+function renderCores(n) {
+  const layout = coreLayout(n);
+  if (layout.mode === coreMode && (layout.mode !== 'sparks' || coreCells.length === n)) return;
+  coreMode = layout.mode;
+  coreCells = layout.mode !== 'sparks' ? [] : Array.from({ length: n }, (_, i) => {
+    const pct = h('span', { class: 'core-pct mono' }, '—');
+    const canvas = h('canvas', { class: 'core-spark' });
+    const el = h('div', { class: 'core' }, h('div', { class: 'core-head mono' }, h('span', { class: 'core-name' }, 'CPU' + i), pct), canvas);
+    return { el, pct, canvas };
+  });
+  setChildren($('cpu-cores'), coreCells.map(c => c.el));
+  if (layout.mode === 'sparks') $('cpu-cores').style.gridTemplateColumns = 'repeat(' + layout.cols + ', minmax(0, 1fr))';
+  $('cpu-bars').setAttribute('aria-label', 'Load of each of the ' + n + ' CPU threads');
+  $('cpu-detail').hidden = !n;
+  showDetail('cpu', n > 0 && $('cpu-detail').getAttribute('aria-pressed') === 'true');
+}
+
 function renderVitalText() {
   const { ok, view: v, lastOkAt } = state;
   const stale = ok ? '' : lastOkAt ? 'unavailable · last known ' + new Date(lastOkAt).toLocaleTimeString() : 'unavailable · no successful poll yet';
@@ -102,8 +232,22 @@ function renderVitalText() {
   $('mem-swap').textContent = v && v.swapPct != null ? 'swap ' + v.swapPct.toFixed(0) + '%' : 'swap —';
   $('mem-sub').textContent = v && v.mem.total ? gib(v.mem.used) + ' / ' + gib(v.mem.total) + ' GiB' : '—';
   $('mem-free').textContent = v && v.mem.available != null ? gib(v.mem.available) + ' GiB available' : '—';
-  $('stor-sub').textContent = v && v.storSize ? tib(v.storSize - v.storUsed) + ' TiB free of ' + tib(v.storSize) + ' TiB' : '—';
-  $('stor-note').textContent = v ? v.fsList.length + (v.fsList.length === 1 ? ' drive' : ' drives') : '—';
+  const ci = v ? v.cpuInfo : null;
+  $('cpu-meta').title = ci && ci.ghz ? 'clock speed right now' : '';
+  setText($('cpu-meta'), ci ? [ci.cores && ci.cores + (ci.cores === 1 ? ' core' : ' cores'), ci.ghz && ci.ghz.toFixed(2) + ' GHz'].filter(Boolean).join(' · ') : '');
+  setText($('mem-cache'), v && v.mem.cached != null ? gib(v.mem.cached + (v.mem.buffers || 0)) + ' GiB cache · buffers' : '');
+  const drive = v ? pickDrive(v.fsList, state.storPick) : null;
+  renderStorPick(v, drive);
+  if (drive) {
+    const free = bytes(drive.free), size = bytes(drive.size);
+    setText($('stor-sub'), free.n + ' ' + free.u + ' free of ' + size.n + ' ' + size.u);
+    setText($('stor-note'), drive.os ? 'OS drive' : 'one drive');
+  } else {
+    setText($('stor-sub'), v && v.storSize ? tib(v.storSize - v.storUsed) + ' TiB free of ' + tib(v.storSize) + ' TiB' : '—');
+    setText($('stor-note'), v ? v.fsList.length + (v.fsList.length === 1 ? ' drive' : ' drives') : '—');
+  }
+  renderSlots(v ? v.memslots : []);
+  renderCores(v ? v.percpu.length : 0);
   renderLinks(v ? v.links.slice(0, 2) : []);
 }
 
@@ -135,7 +279,7 @@ function warnIcon(color) {
   return svg;
 }
 
-// ── storage breakdown: OS drive first, then by size; mounts fade in, unmounts fade out ──
+// ── storage breakdown: OS drive first, then fullest first; mounts fade in, unmounts fade out ──
 const FS_LEAVE_MS = 450;
 let fsPainted = false; // the first paint shows rows without the fade-in
 
@@ -386,15 +530,24 @@ function paintVitals() {
   const col = p => (dim ? COLORS.muted : tone(p));
   setGauge($('cpu-gauge'), disp.cpu, col(disp.cpu), v ? disp.cpu.toFixed(1) : '—');
   setGauge($('mem-gauge'), disp.mem, col(disp.mem), v ? disp.mem.toFixed(1) : '—');
-  setGauge($('stor-gauge'), disp.stor, col(disp.stor), v && v.storPct != null ? disp.stor.toFixed(1) : '—');
+  setGauge($('stor-gauge'), disp.stor, col(disp.stor), v && (v.storPct != null || pickDrive(v.fsList, state.storPick)) ? disp.stor.toFixed(1) : '—');
   const bar = $('stor-bar');
   bar.style.width = clampPct(disp.stor).toFixed(1) + '%';
   bar.style.background = col(disp.stor);
   const rx = rate(disp.rx), tx = rate(disp.tx);
   $('rx-num').textContent = v ? rx.n : '—'; $('rx-unit').textContent = rx.u;
   $('tx-num').textContent = v ? tx.n : '—'; $('tx-unit').textContent = tx.u;
-  drawSpark($('cpu-spark'), [{ data: hist.cpu, color: col(disp.cpu), fill: 'var(--healthy-dim)' }], { max: 100 });
-  drawSpark($('mem-spark'), [{ data: hist.mem, color: col(disp.mem), fill: 'var(--healthy-dim)' }], { max: 100 });
+  // zoomed to the recent range, so a steady 12% reads as a real line instead of a flat one on the floor
+  drawSpark($('cpu-spark'), [{ data: hist.cpu, color: col(disp.cpu), fill: 'var(--healthy-dim)' }], zoomRange(hist.cpu));
+  drawSpark($('mem-spark'), [{ data: hist.mem, color: col(disp.mem), fill: 'var(--healthy-dim)' }], zoomRange(hist.mem, { minSpan: 4 }));
+  const lastOf = i => { const d = hist.percpu[i] || []; return d.length ? d[d.length - 1] : null; };
+  coreCells.forEach((c, i) => {
+    const last = lastOf(i);
+    setText(c.pct, last == null || !v ? '—' : last.toFixed(0) + '%');
+    c.pct.style.color = last == null ? '' : col(last);
+    drawSpark(c.canvas, [{ data: hist.percpu[i] || [], color: last == null ? COLORS.muted : col(last), fill: 'var(--healthy-dim)' }], { max: 100 });
+  });
+  if (coreMode === 'bars' && !$('cpu-bars').hidden) drawBars($('cpu-bars'), hist.percpu.map((_, i) => lastOf(i) ?? 0), { colorOf: col });
   drawSpark($('net-spark'), [
     { data: hist.rx, color: dim ? COLORS.muted : COLORS.healthy },
     { data: hist.tx, color: dim ? 'var(--t-placeholder)' : COLORS.violet }
@@ -470,9 +623,37 @@ $('ct-head').addEventListener('click', e => {
   state.sortKey = k;
   renderContainers();
 });
+for (const k of Object.keys(DETAIL)) $(k + '-detail').addEventListener('click', e => showDetail(k, e.currentTarget.getAttribute('aria-pressed') !== 'true'));
+
+$('stor-pick').addEventListener('click', () => ($('stor-pick-list').hidden ? openPick() : closePick(true)));
+$('stor-pick').addEventListener('keydown', e => {
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); openPick(); }
+});
+$('stor-pick-list').addEventListener('click', e => {
+  const li = e.target.closest('.pick-opt');
+  if (li) choosePick(li.dataset.mnt);
+});
+$('stor-pick-list').addEventListener('mousemove', e => {
+  const li = e.target.closest('.pick-opt');
+  if (li && !li.classList.contains('active')) setActive(li);
+});
+$('stor-pick-list').addEventListener('keydown', e => {
+  const opts = pickOptions(), at = opts.findIndex(o => o.classList.contains('active'));
+  const go = i => { e.preventDefault(); setActive(opts[(i + opts.length) % opts.length]); };
+  if (e.key === 'ArrowDown') go(at + 1);
+  else if (e.key === 'ArrowUp') go(at - 1);
+  else if (e.key === 'Home') go(0);
+  else if (e.key === 'End') go(opts.length - 1);
+  else if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); if (opts[at]) choosePick(opts[at].dataset.mnt); }
+  else if (e.key === 'Escape') { e.preventDefault(); closePick(true); }
+  else if (e.key === 'Tab') closePick(false);
+});
+document.addEventListener('pointerdown', e => { if (!e.target.closest('.pick')) closePick(false); });
+
 function onVisibility() {
   if (document.hidden) pollers.forEach(p => p.stop());
   else {
+    if (pollers.some(p => !p.running)) loadHistory(); // fill the gap while the tab was hidden
     for (const p of pollers) if (!p.running) { p.pollNow(); p.start(); }
     markDirty();
   }
@@ -487,6 +668,7 @@ setInterval(() => {
 }, 1000);
 
 renderSlow();
+loadHistory();
 pollers.forEach(p => { p.pollNow(); p.start(); });
 markDirty();
 terminal = mountTerminal({ onState: setFooterShell });

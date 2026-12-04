@@ -6,6 +6,11 @@ After=network.target
 User=@USER@
 Group=@USER@
 SupplementaryGroups=systemd-journal
+# Memory slot details (size, type, speed) need root once per start; the service itself stays unprivileged.
+# dmidecode needs root: root writes its output straight into /run, where only root can create files
+# (so nothing can be planted for it to follow), then hands the file to the service user, mode 0600.
+ExecStartPre=+/bin/sh -c 'f=/run/dash-events-dmi.txt; rm -f "$f"; command -v dmidecode >/dev/null 2>&1 || exit 0; umask 077; set -C; dmidecode -t 17 > "$f" 2>/dev/null && chown @USER@:@USER@ "$f"; exit 0'
+ExecStopPost=+/bin/rm -f /run/dash-events-dmi.txt
 ExecStart=/usr/bin/python3 -I @APP_DIR@/dash-events/dash_events.py --host 127.0.0.1 --port 7682 --www @APP_DIR@/www --config-dir @CONFIG_DIR@ @ALLOWED_HOST_ARGS@
 Restart=on-failure
 RestartSec=5
