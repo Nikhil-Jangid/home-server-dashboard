@@ -2,8 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { KEYBAR, keyBarSeq, ctrlSeq, keyToSeq } from '../www/js/vt.js';
 
-test('the key bar offers Esc, Tab, Ctrl, the four arrows and Backspace, in that order', () => {
-  assert.deepEqual(KEYBAR.map(k => k.key), ['Escape', 'Tab', 'Control', 'ArrowLeft', 'ArrowUp', 'ArrowDown', 'ArrowRight', 'Backspace']);
+test('the key bar offers the keys a phone keyboard lacks, in order', () => {
+  assert.deepEqual(KEYBAR.map(k => k.key), ['Escape', 'Tab', 'Control', 'ArrowLeft', 'ArrowUp', 'ArrowDown', 'ArrowRight', 'Backspace',
+    'Interrupt', '|', '/', '-', '~', 'Home', 'End']);
   for (const k of KEYBAR) assert.ok(k.label && k.name, k.key + ' needs a visible label and an accessible name');
 });
 
@@ -15,6 +16,9 @@ test('each key sends the same bytes as the physical key', () => {
   assert.equal(keyBarSeq('Tab'), '\t');
   assert.equal(keyBarSeq('ArrowUp'), '\x1b[A');
   assert.equal(keyBarSeq('Backspace'), '\x7f');
+  assert.equal(keyBarSeq('Interrupt'), '\x03');
+  for (const ch of '|/-~') assert.equal(keyBarSeq(ch), ch);
+  for (const key of ['Home', 'End']) assert.equal(keyBarSeq(key), keyToSeq({ key }), key);
 });
 
 test('Esc from the bar is sent even in fullscreen, where the physical key exits fullscreen', () => {

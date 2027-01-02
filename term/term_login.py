@@ -4,8 +4,9 @@
 ttyd runs this once per connection, as the service user, in place of a shell:
     /usr/bin/python3 -I <repo>/term/term_login.py
 It prints `<host> login:` / `Password:` like login(1), checks the username against the service user and
-the password against a scrypt hash in ~/.config/home-server-dashboard/term.pass, and only on success execs bash
-with the dashboard rc file. A global failure counter (flock-protected) adds a growing delay after 5
+the password against a scrypt hash in ~/.config/home-server-dashboard/term.pass, and only on success execs
+session_keeper.py, which joins (or starts) the shell that stays alive between connections; without that file it
+execs bash with the dashboard rc file. A global failure counter (flock-protected) adds a growing delay after 5
 consecutive failures.
 
 `--write-hash PATH` (used by setup.sh, never reachable from ttyd, which passes no arguments) reads a new
@@ -58,6 +59,8 @@ HASH_PATH = os.path.expanduser("~/.config/home-server-dashboard/term.pass")
 STATE_PATH = os.path.expanduser("~/.local/state/home-server-dashboard/term-login.json")
 
 RCFILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dashboard.bashrc")
+
+KEEPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "session_keeper.py")
 
 WRITE_HASH_MAX = 1024
 WRITE_HASH_MIN_CHARS = 12
@@ -576,6 +579,17 @@ def exec_shell(home, execv=os.execv):
     execv("/bin/bash", ["bash", "--rcfile", RCFILE, "-i"])
 
 
+def exec_session(home, execv=os.execv):
+    """Join the kept session. Exec, not a child, so nothing that held the password stays in memory."""
+    if not os.path.isfile(KEEPER):
+        exec_shell(home, execv=execv)
+        return
+    syslog.closelog()
+    soft = _saved_core[0] if _saved_core is not None else 0
+    execv(sys.executable or "/usr/bin/python3",
+          [sys.executable or "/usr/bin/python3", "-I", KEEPER, "attach", str(soft)])
+
+
 # ---------------------------------------------------------------- --write-hash
 
 def _err(msg):
@@ -651,7 +665,7 @@ def _say(io, msg):
         pass
 
 
-def main(argv=None, *, io=None, execv=os.execv):
+def main(argv=None, *, io=None, execv=os.execv, enter=exec_session):
     argv = sys.argv[1:] if argv is None else list(argv)
     _no_core_dumps()
     syslog.openlog(ident="term-login", logoption=0, facility=syslog.LOG_AUTH)
@@ -693,7 +707,7 @@ def main(argv=None, *, io=None, execv=os.execv):
     if ok is not True:
         return 1
     try:
-        exec_shell(pwd.getpwuid(os.getuid()).pw_dir, execv=execv)
+        enter(pwd.getpwuid(os.getuid()).pw_dir, execv=execv)
     except Exception:
         try:
             syslog.openlog(ident="term-login", logoption=0, facility=syslog.LOG_AUTH)
@@ -706,4 +720,7 @@ def main(argv=None, *, io=None, execv=os.execv):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    rc = main()
+    # ttyd reports a non-zero exit to the page as a lost connection, which the page answers by reconnecting. A login
+    # that was given up or refused is not that: exit 0, and the page waits for the user.
+    sys.exit(rc if len(sys.argv) > 1 else 0)

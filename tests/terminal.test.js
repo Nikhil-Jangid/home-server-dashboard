@@ -24,9 +24,10 @@ beforeEach(() => {
   dom = installFakeDom();
   sockets = []; fetches = 0; rafs = []; resolvers = [];
   const ids = ['term-out:pre', 'term-shell', 'term-panel', 'term-scrim', 'term-session', 'term-dot', 'term-label', 'term-overlay',
-    'term-overlay-reason', 'term-body', 'term-reconnect:button', 'term-overlay-btn:button', 'term-clear:button', 'term-fs:button', 'term-grab', 'term-keys', 'term-input:textarea'];
+    'term-overlay-reason', 'term-body', 'term-reconnect:button', 'term-overlay-btn:button', 'term-clear:button', 'term-fs:button', 'term-grab', 'term-keys', 'term-jump:button', 'term-note', 'term-copy:button', 'term-input:textarea'];
   page = {};
   for (const spec of ids) { const [id, tag] = spec.split(':'); page[id] = dom.page(id, tag || 'div'); }
+  Object.assign(page['term-out'], { scrollTop: 0, scrollHeight: 0 });
   page['term-out'].focus = () => { page['term-out'].focused = true; };
   const title = document.createElement('div');
   page['term-overlay'].querySelector = () => title;
@@ -180,7 +181,7 @@ const typed = () => sockets[0].sent.slice(1).map(d => d.slice(1)); // drop the h
 test('the key bar is built from text and labelled buttons', async () => {
   await openTerminal();
   const btns = page['term-keys'].childNodes;
-  assert.deepEqual(btns.map(b => b.textContent), ['Esc', 'Tab', 'Ctrl', '←', '↑', '↓', '→', '⌫']);
+  assert.deepEqual(btns.map(b => b.textContent), ['Esc', 'Tab', 'Ctrl', '←', '↑', '↓', '→', '⌫', '^C', '|', '/', '-', '~', 'Home', 'End']);
   for (const b of btns) {
     assert.equal(b.tagName, 'BUTTON');
     assert.equal(b.getAttribute('type'), 'button');
@@ -405,4 +406,193 @@ test('the session label is set from the server settings, as plain text', () => {
   assert.equal(page['term-session'].textContent, 'ann@box');
   term.setSession(null);
   assert.equal(page['term-session'].textContent, '—');
+});
+
+// ── paste, taps, scrolling, holding, reconnecting ──
+const PROMPT = '\x1b[?2004h~ > ';
+const all = () => sockets.at(-1).sent.slice(1).filter(d => d[0] === '0').map(d => d.slice(1));
+
+test('pasting several lines at the prompt wraps them, from the keyboard and from the phone menu', async () => {
+  await openTerminal();
+  sockets[0].message(PROMPT);
+  const ev = { clipboardData: { getData: () => 'a\nb\n' } };
+  page['term-out'].fire('paste', ev);
+  page['term-input'].fire('paste', ev);
+  const S = page['term-input'].value;
+  soft(page['term-input'], S + 'a\nb', { inputType: 'insertFromPaste' });
+  soft(page['term-input'], S + 'c\nd', { inputType: 'insertText' });          // a keyboard's clipboard button
+  assert.deepEqual(all(), ['\x1b[200~a\rb\r\x1b[201~', '\x1b[200~a\rb\r\x1b[201~', '\x1b[200~a\rb\x1b[201~', '\x1b[200~c\rd\x1b[201~']);
+  assert.equal(page['term-input'].value, S);
+});
+
+test('arrows switch to the form a full-screen program asks for, and Esc reaches it in fullscreen', async () => {
+  await openTerminal();
+  page['term-fs'].fire('click');
+  page['term-out'].fire('keydown', { key: 'Escape' });
+  assert.deepEqual(all(), [], 'outside a program Esc leaves fullscreen');
+  sockets[0].message('\x1b[?1049h\x1b[?1h');
+  page['term-out'].fire('keydown', { key: 'ArrowUp' });
+  page['term-out'].fire('keydown', { key: 'Escape' });
+  keyBtn('ArrowDown').fire('click');
+  assert.deepEqual(all(), ['\x1bOA', '\x1b', '\x1bOB']);
+});
+
+test('the wheel scrolls inside a program only, as arrows or as wheel steps', async () => {
+  await openTerminal();
+  page['term-out'].getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 300 });
+  let stopped = 0;
+  const wheel = d => page['term-body'].fire('wheel', { deltaMode: 1, deltaY: d, clientX: 10, clientY: 10, preventDefault() { stopped++; } });
+  wheel(3);
+  assert.deepEqual([all().length, stopped], [0, 0]);
+  sockets[0].message('\x1b[?1049h');
+  wheel(2); wheel(-1);
+  sockets[0].message('\x1b[?1000h\x1b[?1006h');
+  wheel(4);
+  assert.deepEqual(all(), ['\x1b[B\x1b[B', '\x1b[A', '\x1b[<65;2;1M\x1b[<65;2;1M']);
+});
+
+test('a click reaches a program that asked for the mouse, never the shell', async () => {
+  await openTerminal();
+  page['term-out'].getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 300 });
+  const click = () => page['term-body'].fire('click', { clientX: 20, clientY: 25, pointerType: 'mouse' });
+  sockets[0].message(PROMPT); click();
+  sockets[0].message('\x1b[?1049h'); click();
+  assert.deepEqual(all(), []);
+  sockets[0].message('\x1b[?1000h\x1b[?1006h'); click();
+  assert.deepEqual(all(), ['\x1b[<0;3;2M\x1b[<0;3;2m']);
+});
+
+test('holding an arrow repeats after 400 ms until release; a tap sends one', async () => {
+  await openTerminal();
+  const k = keyBtn('ArrowLeft');
+  k.fire('pointerdown'); mock.timers.tick(399); assert.equal(all().length, 0);
+  mock.timers.tick(1); assert.equal(all().length, 1);
+  mock.timers.tick(60 * 3); assert.equal(all().length, 4);
+  k.fire('pointerup'); k.fire('click'); mock.timers.tick(1000);
+  assert.equal(all().length, 4, 'released: no more, and the click that follows a hold adds nothing');
+  k.fire('pointerdown'); k.fire('pointerup'); k.fire('click');
+  assert.equal(all().length, 5);
+  const tab = keyBtn('Tab'); tab.fire('pointerdown'); mock.timers.tick(1000); tab.fire('pointerup'); tab.fire('click');
+  assert.deepEqual(all().slice(5), ['\t'], 'other keys never repeat');
+});
+
+test('a dropped connection comes back by itself and keeps the text; the kept session then replaces it', async () => {
+  await openTerminal();
+  sockets[0].message('old text');
+  sockets[0].onclose({ code: 1006, wasClean: false });
+  assert.equal(page['term-label'].textContent, 'reconnecting');
+  assert.equal(page['term-overlay'].hidden, true, 'the text stays readable');
+  mock.timers.tick(1000);
+  assert.equal(fetches, 2);
+  resolvers[1](tokenOk()); await tick(); await tick();
+  sockets[1].open(); sockets[1].message('login: '); flush();
+  assert.equal(page['term-out'].textContent, 'old text\nlogin: ');
+  sockets[1].message('\x1b]7337;dash-replay\x07all of it'); flush();
+  assert.equal(page['term-out'].textContent, 'all of it');
+});
+
+test('exit, a takeover and an unfinished login do not reconnect', async () => {
+  for (const [msg, re] of [['\x1b]7337;dash-exit\x07', /closed this session/], ['\x1b]7337;dash-taken\x07', /another device/],
+    ['\x1b]7337;dash-plain\x07', /session has ended/], ['', /login was not completed/]]) {
+    sockets = []; fetches = 0; resolvers = [];
+    await openTerminal();
+    if (msg) sockets[0].message(msg);
+    sockets[0].onclose({ code: 1000, wasClean: true });
+    mock.timers.tick(60_000);
+    assert.equal(fetches, 1);
+    assert.match(page['term-overlay-reason'].textContent, re);
+    assert.equal(page['term-overlay'].hidden, false);
+  }
+});
+
+test('scrolled up, new output shows the jump button instead of moving the view', async () => {
+  await openTerminal();
+  const out = page['term-out'];
+  Object.assign(out, { scrollHeight: 1000, clientHeight: 300, scrollTop: 100 });
+  out.fire('scroll');
+  assert.equal(page['term-jump'].hidden, false);
+  sockets[0].message('more'); flush();
+  assert.equal(out.scrollTop, 100);
+  assert.ok(page['term-jump'].classList.contains('fresh'));
+  page['term-jump'].fire('click');
+  assert.equal(out.scrollTop, 1000);
+  assert.equal(page['term-jump'].hidden, true);
+});
+
+// ── sliding on the space bar: the phone only moves the caret of the focused field ──
+async function openTouch() {
+  globalThis.matchMedia = () => ({ matches: true });
+  const on = {};
+  document.addEventListener = (t, f) => { (on[t] ||= []).push(f); };
+  const inp = page['term-input'];
+  inp.setSelectionRange = (a, b) => { inp.selectionStart = a; inp.selectionEnd = b; };
+  inp.focus = () => {};
+  Date.now = () => clock;
+  let clock = 10_000;
+  await openTerminal();
+  document.activeElement = inp;
+  const to = (a, b = a) => { inp.selectionStart = a; inp.selectionEnd = b; on.selectionchange.forEach(f => f()); };
+  return { inp, to, by: d => to(inp.selectionStart + d), wait: ms => { clock += ms; mock.timers.tick(ms); } };
+}
+const realNow = Date.now;
+afterEach(() => { delete globalThis.matchMedia; Date.now = realNow; });
+const L = '\x1b[D', R = '\x1b[C';
+
+test('sliding sends one arrow per step, at the prompt and inside programs only', async () => {
+  const t = await openTouch();
+  sockets[0].message('Password: ');
+  t.by(-1); t.by(-2);
+  assert.deepEqual(all(), [], 'a password prompt never receives arrows');
+  sockets[0].message('\r\n' + PROMPT + 'echo hi');
+  t.by(-1); t.by(-3); t.by(2); t.by(0);
+  assert.deepEqual(all(), [L, L + L + L, R + R]);
+  sockets[0].message('\x1b[?2004l\x1b[?1049h\x1b[?1h');
+  t.by(1);
+  assert.equal(all().at(-1), '\x1bOC');
+});
+
+test('touching the page, selecting, or a far jump of the caret sends nothing', async () => {
+  const t = await openTouch();
+  sockets[0].message(PROMPT + 'echo hi');
+  page['term-body'].fire('touchstart', { touches: [{ clientX: 1, clientY: 1 }] });
+  t.by(-5);
+  page['term-body'].fire('touchend', { timeStamp: 0 });
+  t.by(3);
+  t.wait(600);
+  t.to(2, 9); t.to(4);
+  t.to(4 + 16);
+  assert.deepEqual(all(), []);
+  t.by(-1);
+  assert.deepEqual(all(), [L], 'the next slide starts from wherever the caret was left');
+});
+
+test('typing between slides sends just the text, and blanks inside pasted text survive', async () => {
+  const t = await openTouch();
+  sockets[0].message(PROMPT);
+  const S = t.inp.value, mid = S.length / 2;
+  assert.match(S, /^\u00a0{20,}$/);
+  const type = (text, ev) => { t.inp.value = S.slice(0, mid) + text + S.slice(mid); t.to(mid + text.length); soft(t.inp, t.inp.value, ev); t.to(t.inp.selectionStart); };
+  type('a', { inputType: 'insertText' }); type(' ', { inputType: 'insertText' });
+  t.inp.value = S.slice(1); t.to(mid - 1); soft(t.inp, t.inp.value, { inputType: 'deleteContentBackward' });
+  type('x\u00a0y', { inputType: 'insertText' });
+  assert.deepEqual(all(), ['a', ' ', '\x7f', 'x\u00a0y']);
+  assert.deepEqual([t.inp.value, t.inp.selectionStart], [S, mid]);
+});
+
+test('near the edge a pause makes room again, whether or not the finger was lifted', async () => {
+  const t = await openTouch();
+  sockets[0].message(PROMPT);
+  const mid = t.inp.value.length / 2;
+  const toEdge = () => { while (t.inp.selectionStart > 2) t.by(-1); };
+  toEdge();
+  const n = all().length;
+  t.wait(399); assert.equal(t.inp.selectionStart, 2);
+  t.wait(1); assert.equal(t.inp.selectionStart, mid);
+  t.to(mid);
+  t.by(-1);                                   // lifted: a new slide from the middle
+  assert.equal(all().length, n + 1);
+  toEdge(); t.wait(400);
+  const m = all().length;
+  t.to(3);                                    // still held: the phone carries on from the edge
+  assert.deepEqual(all().slice(m), [R]);
 });

@@ -1,6 +1,11 @@
-// Line-mode terminal model + ttyd wire protocol. No DOM access.
-const OSC = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
-const CSI = /^\x1b\[([0-9;:?>=]*)([ -\/]*)([@-~])/;
+import { charWidth, acsChar, makeLine, unsplit, unsplitEdge, cutLine } from './chars.js';
+import { createScreen } from './screen.js';
+export { charWidth };
+
+// Terminal model (line mode with scrollback, plus a full-screen mode in screen.js) + ttyd wire protocol. No DOM access.
+const OSC = /\x1b\]([^\x07\x1b]*)(?:\x07|\x1b\\)|\x1b[PX^_][^\x1b]*\x1b\\/g; // OSC, and the DCS/SOS/PM/APC strings
+const MARK = '7337;dash-'; // private OSC the login program uses to tell the page what happened (ready, exit, taken)
+const CSI = /\x1b\[([0-9;:?>=]*)([ -\/]*)([@-~])/y; // sticky: matched in place, without copying the rest of the frame
 const MAX_PENDING = 4096;
 const MAX_COLS = 4096;
 const MAX_COUNT = 1000;
@@ -96,60 +101,57 @@ export function runAttrs(style) {
   return { className: cls.join(' '), color, background };
 }
 
-// Display width of one code point: 2 for East-Asian Wide/Fullwidth and emoji, 0 for combining marks.
-const WIDE = [
-  [0x1100, 0x115f], [0x231a, 0x231b], [0x23e9, 0x23ec], [0x2614, 0x2615], [0x2648, 0x2653], [0x26a1, 0x26a1],
-  [0x26bd, 0x26be], [0x2705, 0x2705], [0x2728, 0x2728], [0x274c, 0x274c], [0x2b50, 0x2b50],
-  [0x2e80, 0x303e], [0x3041, 0x33ff], [0x3400, 0x4dbf], [0x4e00, 0x9fff], [0xa000, 0xa4cf], [0xac00, 0xd7a3],
-  [0xf900, 0xfaff], [0xfe30, 0xfe6f], [0xff01, 0xff60], [0xffe0, 0xffe6],
-  [0x1f300, 0x1f64f], [0x1f680, 0x1f6ff], [0x1f7e0, 0x1f7eb], [0x1f900, 0x1f9ff], [0x1fa70, 0x1faff],
-  [0x20000, 0x3fffd]
-];
-const ZERO = [[0x300, 0x36f], [0x200b, 0x200f], [0x20d0, 0x20ff], [0xfe00, 0xfe0f], [0xfe20, 0xfe2f]];
-const inRanges = (cp, ranges) => {
-  for (const [lo, hi] of ranges) { if (cp < lo) return false; if (cp <= hi) return true; }
-  return false;
-};
-export function charWidth(ch) {
-  const cp = ch.codePointAt(0);
-  if (cp < 0x300) return 1;
-  if (inRanges(cp, ZERO)) return 0;
-  return inRanges(cp, WIDE) ? 2 : 1;
-}
+const ALT_MODES = new Set(['47', '1047', '1049']);
+const MOUSE_MODES = new Set(['1000', '1002', '1003']);
+const defaultModes = () => ({ bracketed: false, appCursor: false, mouse: false, sgrMouse: false, cursorVisible: true });
 
-// Lines are arrays of cells: one code point per cell, with '' as the right half of a wide character.
-export function createVt({ maxLines = 2000 } = {}) {
-  // each line is an array of cells with a parallel per-cell style array on `.s` (null = default)
-  const mk = () => { const l = []; l.s = []; return l; };
+/**
+ * cols/rows are the size the shell was told. Without them (0) lines never wrap and cursor addressing is ignored.
+ * onMark(word) is called for each dash-* marker in the output.
+ */
+export function createVt({ maxLines = 2000, cols = 0, rows = 0, onMark = () => {} } = {}) {
+  const mk = makeLine;
   let lines = [mk()];
   let flags = defaultFlags();
   let style = null;  // interned style written by put()
   let row = 0;   // cursor line (normally the last; cursor up/down move it)
-  let col = 0;   // cursor cell
+  let col = 0;   // cursor cell; equal to cols after a character in the last column, until the next one wraps
+  let base = 0;  // first line of the window the shell thinks it has
+  let region = null; // last row of a scroll region starting at the top, as apt's progress bar sets
+  let saved = null;
   let pending = '';
+  let acs = false;
+  let modes = defaultModes();
+  let alt = null; // the full-screen program's screen while one is running
+  // Where the prompt and the last command's output are, as references to line objects (they survive trimming).
+  let promptLine = lines[0], outStart = null, lastOut = null;
 
   const cur = () => lines[row];
   const text = l => l.join('');
   const last = () => row === lines.length - 1;
+  const join = (from, to) => { let t = ''; for (let i = from; i < to; i++) t += (i > from && !lines[i].soft ? '\n' : '') + text(lines[i]); return t; };
+  const follow = () => { if (rows) base = Math.max(base, lines.length - rows); };
+  const unpend = () => { if (cols && col >= cols) col = cols - 1; };
 
-  // Overwriting half of a wide character blanks the other half so nothing is left dangling.
-  function unsplit(line, i) {
-    if (i >= line.length) return;
-    if (line[i] === '' && i > 0) { line[i - 1] = ' '; line.s[i - 1] = null; }
-    else if (line[i + 1] === '') { line[i + 1] = ' '; line.s[i + 1] = null; }
+  function down(soft) {
+    if (region !== null && row === base + region) { lines.splice(row + 1, 0, mk()); base++; } // scroll only the region
+    else if (last()) lines.push(mk());
+    row++;
+    if (soft) lines[row].soft = true;
+    follow();
   }
-  const cut = (line, at) => { unsplit(line, at); line.length = Math.min(line.length, at); line.s.length = line.length; };
 
   function put(ch) {
     const w = charWidth(ch);
-    const line = cur();
     if (w === 0) { // combining mark: attach to the previous visible cell
+      const line = cur();
       let k = Math.min(col, line.length) - 1;
       while (k > 0 && line[k] === '') k--;
       if (k >= 0) line[k] += ch;
       return;
     }
-    if (col + w > MAX_COLS) return; // never grow a line past MAX_COLS
+    if (cols) { if (col + w > cols) { down(true); col = 0; } } else if (col + w > MAX_COLS) return;
+    const line = cur();
     while (line.length < col) { line.push(' '); line.s.push(null); }
     unsplit(line, col);
     if (w === 2) { unsplit(line, col + 1); line[col + 1] = ''; line.s[col + 1] = style; }
@@ -158,95 +160,238 @@ export function createVt({ maxLines = 2000 } = {}) {
     col += w;
   }
 
-  function csi(params, final) {
+  // A tab keeps its character (so copied text keeps it) and covers the cells up to the next stop.
+  function tab() {
+    if (!cols) { put('\t'); return; }
+    unpend();
+    const line = cur(), to = Math.min(cols - 1, (Math.floor(col / 8) + 1) * 8);
+    if (col >= line.length && to > col) {
+      while (line.length < col) { line.push(' '); line.s.push(null); }
+      for (let i = col; i < to; i++) { line[i] = i === col ? '\t' : ''; line.s[i] = null; }
+    }
+    col = to;
+  }
+
+  function moveTo(r, c) { // cursor addressing, relative to the window
+    if (!rows) return;
+    row = base + Math.min(rows - 1, Math.max(0, r));
+    while (lines.length <= row) lines.push(mk());
+    col = Math.min((cols || MAX_COLS) - 1, Math.max(0, c));
+  }
+
+  function setMode(p, on) {
+    if (p === '1') modes.appCursor = on;
+    else if (p === '25') modes.cursorVisible = on;
+    else if (MOUSE_MODES.has(p)) modes.mouse = on;
+    else if (p === '1006') modes.sgrMouse = on;
+    else if (p === '2004') {
+      if (on === modes.bracketed && on) return;
+      modes.bracketed = on;
+      if (alt) return;
+      if (on) { // the shell is about to print its prompt: what came since the last command is that command's output
+        promptLine = cur();
+        if (outStart && (cur() !== outStart || col > 0)) lastOut = { from: outStart, to: cur(), col };
+        outStart = null;
+      } else outStart = cur();
+    } else if (ALT_MODES.has(p)) {
+      if (on && !alt) alt = createScreen(cols || 80, rows || 24);
+      else if (!on && alt) { alt = null; modes.cursorVisible = true; }
+    }
+  }
+
+  function csi(params, inter, final) {
+    if (inter) return;
+    if (params[0] === '?' && (final === 'h' || final === 'l')) { for (const p of params.slice(1).split(';', 32)) setMode(p, final === 'h'); return; }
+    if (final === 'm') {
+      if (!params.includes(':') && !/[?>=]/.test(params)) { applySgr(flags, params.split(';', MAX_SGR_PARAMS)); style = internStyle(flags); }
+      return;
+    }
+    if (alt) { if (!/[?>=]/.test(params)) alt.csi(params, final, style); return; }
     const n = Math.min(MAX_COUNT, Math.max(1, parseInt(params, 10) || 1));
+    const max = cols ? cols - 1 : MAX_COLS;
+    unpend();
     const line = cur();
     switch (final) {
       case 'J':
-        if (params === '2' || params === '3') { lines = [mk()]; row = 0; col = 0; }
-        else if (params === '' || params === '0') { cut(line, col); lines.length = row + 1; }
+        if (params === '2' || params === '3') { lines = [mk()]; row = 0; col = 0; base = 0; promptLine = lines[0]; }
+        else if (params === '' || params === '0') { cutLine(line, col); lines.length = row + 1; }
         break;
       case 'K':
-        if (params === '' || params === '0') cut(line, col);
+        if (params === '' || params === '0') cutLine(line, col);
         else if (params === '1') {
           const end = Math.min(col + 1, line.length);
-          unsplit(line, end);
+          unsplitEdge(line, end);
           for (let i = 0; i < end; i++) { line[i] = ' '; line.s[i] = null; }
         } else if (params === '2') { line.length = 0; line.s.length = 0; }
         break;
       case 'A': row = Math.max(0, row - n); break;
       case 'B': row = Math.min(lines.length - 1, row + n); break;
-      case 'C': col = Math.min(MAX_COLS, col + n); break;
+      case 'C': col = Math.min(max, col + n); break;
       case 'D': col = Math.max(0, col - n); break;
-      case 'G': col = Math.min(MAX_COLS, n - 1); break;
-      case 'P': unsplit(line, col); unsplit(line, col + n); line.splice(col, n); line.s.splice(col, n); break;
-      case '@': if (col < line.length) { unsplit(line, col); line.splice(col, 0, ...Array(n).fill(' ')); line.s.splice(col, 0, ...Array(n).fill(null)); line.length = Math.min(line.length, MAX_COLS); line.s.length = line.length; } break;
-      case 'm':
-        if (!params.includes(':') && !/[?>=]/.test(params)) { applySgr(flags, params.split(';', MAX_SGR_PARAMS)); style = internStyle(flags); }
+      case 'G': col = Math.min(max, n - 1); break;
+      case 'H': case 'f': { const [r, c] = params.split(';'); moveTo((parseInt(r, 10) || 1) - 1, (parseInt(c, 10) || 1) - 1); break; }
+      case 'd': moveTo(n - 1, col); break;
+      case 'r': { // only a region that starts at the top is modelled
+        const [t, b] = params.split(';').map(x => parseInt(x, 10) || 0);
+        region = rows && t <= 1 && b > 0 && b < rows ? b - 1 : null;
+        moveTo(0, 0);
         break;
-      default: break; // cursor addressing, modes: ignored in line mode
+      }
+      case 's': save(); break;
+      case 'u': restore(); break;
+      case 'P': unsplit(line, col); unsplitEdge(line, col + n); line.splice(col, n); line.s.splice(col, n); break;
+      case '@': if (col < line.length) { unsplitEdge(line, col); line.splice(col, 0, ...Array(n).fill(' ')); line.s.splice(col, 0, ...Array(n).fill(null)); line.length = Math.min(line.length, cols || MAX_COLS); line.s.length = line.length; } break;
+      default: break;
     }
+  }
+  const save = () => { saved = { r: row - base, col }; };
+  const restore = () => { if (saved && rows) moveTo(saved.r, saved.col); };
+
+  function esc(c) { // two-character escapes
+    if (alt) { alt.esc(c); return; }
+    if (c === '7') save(); else if (c === '8') restore();
   }
 
   function write(txt) {
-    txt = (pending + txt).replace(OSC, '');
+    txt = (pending + txt).replace(OSC, (_, body) => (body && body.startsWith(MARK) ? '\x1b]' + body + '\x07' : ''));
     pending = '';
     for (let i = 0; i < txt.length; i++) {
       const ch = txt[i];
       if (ch === '\x1b') {
-        const rest = txt.slice(i);
-        const m = CSI.exec(rest);
-        if (m) { csi(m[1], m[3]); i += m[0].length - 1; continue; }
-        const incomplete = rest.length === 1 || rest.startsWith('\x1b]') || /^\x1b\[[0-9;:?>=]*[ -\/]*$/.test(rest) || /^\x1b[()*+]$/.test(rest);
-        if (incomplete) { pending = rest.length <= MAX_PENDING ? rest : ''; break; }
-        i += '()*+'.includes(rest[1]) ? 2 : 1; // ESC ( B  /  ESC =
+        if (txt.startsWith(']' + MARK, i + 1)) { // a complete marker: handled in order with the text around it
+          const end = txt.indexOf('\x07', i);
+          if (end > 0) { onMark(txt.slice(i + 2 + MARK.length, end)); i = end; continue; }
+        }
+        CSI.lastIndex = i;
+        const m = CSI.exec(txt);
+        if (m) { csi(m[1], m[2], m[3]); i += m[0].length - 1; continue; }
+        const rest = txt.slice(i, i + MAX_PENDING + 1);
+        const incomplete = rest.length === 1 || /^\x1b[\]PX^_]/.test(rest) || /^\x1b\[[0-9;:?>=]*[ -\/]*$/.test(rest) || /^\x1b[()*+]$/.test(rest);
+        if (incomplete) { const r = txt.slice(i); pending = r.length <= MAX_PENDING ? r : ''; break; }
+        if ('()*+'.includes(rest[1])) { if (rest[1] === '(') acs = rest[2] === '0'; i += 2; } // ESC ( B
+        else { esc(rest[1]); i += 1; }                                                          // ESC =
         continue;
       }
+      if (alt && alt.control(ch)) continue;
       if (ch === '\r') { col = 0; continue; }
-      if (ch === '\n') { if (last()) lines.push(mk()); row++; col = 0; continue; }
-      if (ch === '\b') { col = Math.max(0, col - 1); continue; }
-      if (ch < ' ' && ch !== '\t') continue;
+      if (ch === '\n') { down(false); col = 0; continue; }
+      if (ch === '\b') { unpend(); col = Math.max(0, col - 1); continue; }
+      if (ch === '\t') { tab(); continue; }
+      if (ch < ' ' || ch === '\x7f') continue;
+      const print = c => (alt ? alt.put(c, style) : put(c));
       // astral code points arrive as surrogate pairs: take both halves as one character
-      if (ch >= '\ud800' && ch <= '\udbff' && i + 1 < txt.length && txt[i + 1] >= '\udc00' && txt[i + 1] <= '\udfff') { put(ch + txt[i + 1]); i++; continue; }
+      if (ch >= '\ud800' && ch <= '\udbff' && i + 1 < txt.length && txt[i + 1] >= '\udc00' && txt[i + 1] <= '\udfff') { print(ch + txt[i + 1]); i++; continue; }
       if (ch >= '\ud800' && ch <= '\udbff' && i + 1 === txt.length) { pending = ch; break; } // pair split across frames
-      put(ch);
+      print(acs ? acsChar(ch) : ch);
     }
-    if (lines.length > maxLines) { const drop = lines.length - maxLines; lines = lines.slice(drop); row = Math.max(0, row - drop); }
+    if (lines.length > maxLines) {
+      const drop = lines.length - maxLines;
+      lines = lines.slice(drop);
+      row = Math.max(0, row - drop);
+      base = Math.max(0, base - drop);
+    }
   }
+
+  const at = () => (cols ? Math.min(col, cols - 1) : col); // a cursor waiting to wrap is shown on the last cell
 
   function snapshot() {
-    const line = cur();
-    const head = lines.slice(0, row).map(text).join('\n') + (row > 0 ? '\n' : '');
-    const tail = lines.slice(row + 1).map(text).join('\n');
-    return { before: head + text(line.slice(0, col)), after: text(line.slice(col)) + (last() ? '' : '\n' + tail) };
+    const line = cur(), c = at();
+    const nl = i => (i < lines.length && !lines[i].soft ? '\n' : '');
+    return {
+      before: join(0, row) + (row > 0 ? nl(row) : '') + text(line.slice(0, c)),
+      after: text(line.slice(c)) + nl(row + 1) + join(row + 1, lines.length)
+    };
   }
 
-  /** Styled runs split at the cursor; only the newest `styledLines` lines carry styles. */
+  /** Styled runs split at the cursor; only the newest `styledLines` lines (not counting wrapped rows) carry styles. */
   function runs({ styledLines = 500 } = {}) {
-    const firstStyled = lines.length - Math.max(0, styledLines);
+    const src = alt ? alt.lines : lines, r = alt ? alt.row : row, c = alt ? alt.col : at();
+    let firstStyled = src.length;
+    for (let left = alt ? Infinity : Math.max(0, styledLines); left > 0 && firstStyled > 0;) { firstStyled--; if (!src[firstStyled].soft) left--; }
     const add = (out, t, st) => {
       if (t === '') return;
       const lastRun = out[out.length - 1];
       if (lastRun && lastRun.style === st) lastRun.text += t; else out.push({ text: t, style: st });
     };
-    const nl = out => { if (out.length) out[out.length - 1].text += '\n'; else out.push({ text: '\n', style: null }); };
+    const nl = (out, li) => { if (src[li].soft) return; if (out.length) out[out.length - 1].text += '\n'; else out.push({ text: '\n', style: null }); };
     const cells = (out, li, from, to) => {
-      const l = lines[li], styled = li >= firstStyled;
+      const l = src[li], styled = li >= firstStyled;
       for (let i = from; i < Math.min(to, l.length); i++) add(out, l[i], styled ? l.s[i] || null : null);
     };
     const before = [], after = [];
-    for (let li = 0; li < row; li++) { cells(before, li, 0, Infinity); nl(before); }
-    cells(before, row, 0, col);
-    cells(after, row, col, Infinity);
-    for (let li = row + 1; li < lines.length; li++) { nl(after); cells(after, li, 0, Infinity); }
+    for (let li = 0; li < r; li++) { cells(before, li, 0, Infinity); nl(before, li + 1); }
+    cells(before, r, 0, c);
+    if (alt && src[r].length < c) add(before, ' '.repeat(c - src[r].length), null);
+    cells(after, r, c, Infinity);
+    for (let li = r + 1; li < src.length; li++) { nl(after, li); cells(after, li, 0, Infinity); }
     return { before, after };
+  }
+
+  const promptRow = () => Math.max(0, lines.lastIndexOf(promptLine));
+
+  /**
+   * Arrow keys that move the shell's cursor to cell `c` of the row `dRow` rows from the cursor's.
+   * '' unless the shell is at its prompt and the row belongs to what is being typed. Tapping past either end of the
+   * command sends more arrows than needed, which the shell ignores.
+   */
+  function arrowsTo(dRow, c) {
+    if (alt || !modes.bracketed) return '';
+    let r = row + dRow;
+    if (r < promptRow()) return '';
+    if (r >= lines.length) { r = lines.length - 1; c = Infinity; }
+    c = Math.max(0, Math.min(c, lines[r].length));
+    while (c > 0 && lines[r][c] === '') c--;
+    const back = r < row || (r === row && c < col);
+    const [r0, c0, r1, c1] = back ? [r, c, row, col] : [row, col, r, c];
+    let n = 0;
+    for (let i = r0; i <= r1; i++) {
+      const l = lines[i], from = i === r0 ? c0 : 0, to = i === r1 ? Math.min(c1, l.length) : l.length;
+      for (let k = from; k < to; k++) if (l[k] !== '') n++;
+      if (i < r1 && !lines[i + 1].soft) n++;
+    }
+    return (modes.appCursor ? '\x1bO' : '\x1b[').concat(back ? 'D' : 'C').repeat(Math.min(n, MAX_COLS));
+  }
+
+  /** Text printed by the last finished command, or by the one still running. */
+  function lastOutput() {
+    const from = outStart || (lastOut && lastOut.from);
+    if (!from) return '';
+    const a = Math.max(0, lines.indexOf(from));
+    if (outStart) return join(a, lines.length).replace(/\s+$/, '');
+    const b = lines.indexOf(lastOut.to);
+    if (b < 0) return '';
+    const head = b > a ? join(a, b) : '', tail = text(lastOut.to.slice(0, lastOut.col));
+    return (head + (head && tail && !lines[b].soft ? '\n' : '') + tail).replace(/\s+$/, '');
+  }
+
+  function clear() {
+    lines = [mk()]; row = 0; col = 0; base = 0; pending = ''; flags = defaultFlags(); style = null;
+    region = null; saved = null; promptLine = lines[0]; outStart = null; lastOut = null;
+    if (alt) alt.clear();
   }
 
   return {
     write,
     runs,
-    clear() { lines = [mk()]; row = 0; col = 0; pending = ''; flags = defaultFlags(); style = null; },
-    text: () => lines.map(text).join('\n'),
+    clear,
+    /** Forget everything a dead connection left behind (modes, a full-screen program) but keep the text. */
+    reset() {
+      alt = null; modes = defaultModes(); acs = false; pending = ''; flags = defaultFlags(); style = null; region = null; saved = null; outStart = null;
+      row = lines.length - 1; col = lines[row].length; promptLine = lines[row];
+    },
+    resize(c, r) {
+      const grew = r > rows;
+      cols = c; rows = r; region = null;
+      if (grew) base = Math.max(0, Math.min(base, lines.length - rows)); else follow();
+      if (alt) alt.resize(c, r);
+    },
+    get modes() { return modes; },
+    get fullscreen() { return alt !== null; },
+    /** Rows from the prompt to the cursor, and from the cursor to the end of the text. */
+    get promptSpan() { return { above: modes.bracketed ? Math.max(0, row - promptRow()) : 0, below: lines.length - 1 - row }; },
+    arrowsTo,
+    lastOutput,
+    text: () => (alt ? alt.text() : join(0, lines.length)),
     snapshot
   };
 }
@@ -323,11 +468,50 @@ export const KEYBAR = [
   { key: 'ArrowUp', label: '↑', name: 'Up arrow' },
   { key: 'ArrowDown', label: '↓', name: 'Down arrow' },
   { key: 'ArrowRight', label: '→', name: 'Right arrow' },
-  { key: 'Backspace', label: '⌫', name: 'Backspace' }
+  { key: 'Backspace', label: '⌫', name: 'Backspace' },
+  { key: 'Interrupt', label: '^C', name: 'Control C, stop the running command', seq: '\x03' },
+  { key: '|', label: '|', name: 'Pipe', seq: '|' },
+  { key: '/', label: '/', name: 'Slash', seq: '/' },
+  { key: '-', label: '-', name: 'Dash', seq: '-' },
+  { key: '~', label: '~', name: 'Tilde', seq: '~' },
+  { key: 'Home', label: 'Home', name: 'Home, start of the line' },
+  { key: 'End', label: 'End', name: 'End of the line' }
 ];
+/** Keys that repeat while held. */
+export const REPEATS = new Set(['ArrowLeft', 'ArrowUp', 'ArrowDown', 'ArrowRight', 'Backspace']);
 
 /** Bytes a key-bar key sends: the physical key's sequence (Esc too, even in fullscreen). Control latches instead → null. */
-export const keyBarSeq = key => (key !== 'Control' && KEYBAR.some(k => k.key === key) ? KEYS[key] : null);
+export function keyBarSeq(key) {
+  const k = KEYBAR.find(x => x.key === key);
+  return !k || key === 'Control' ? null : k.seq ?? KEYS[key];
+}
+
+/** Arrow, Home and End keys in the form the running program asked for. */
+export const cursorKey = (seq, appCursor) => (appCursor ? seq.replace(/^\x1b\[([A-DHF])$/, '\x1bO$1') : seq);
+
+/**
+ * Pasted text as input. Control characters are dropped (so the text cannot end the paste early or press keys);
+ * when the program supports it the text is wrapped, so several lines wait for Enter instead of running.
+ */
+export function pasteSeq(text, bracketed) {
+  const t = String(text).replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '').replace(/\n/g, '\r');
+  return bracketed && t ? '\x1b[200~' + t + '\x1b[201~' : t;
+}
+
+const mouse = (button, col, row, sgr, release) => {
+  if (sgr) return '\x1b[<' + button + ';' + (col + 1) + ';' + (row + 1) + (release ? 'm' : 'M');
+  if (col > 222 || row > 222) return ''; // the old encoding has one byte per coordinate
+  return '\x1b[M' + String.fromCharCode(32 + (release ? 3 : button), 33 + col, 33 + row);
+};
+/** A left click, or one wheel step (dir < 0 = up), at a zero-based cell. */
+export const clickSeq = (col, row, sgr) => mouse(0, col, row, sgr, false) + mouse(0, col, row, sgr, true);
+export const wheelSeq = (dir, col, row, sgr) => mouse(dir < 0 ? 64 : 65, col, row, sgr, false);
+
+/** Zero-based cell under a point, given the box of the first cell. */
+export const cellAt = (x, y, origin, cell, cols, rows) => ({
+  col: Math.min(cols - 1, Math.max(0, Math.floor((x - origin.x) / cell.w))),
+  row: Math.min(rows - 1, Math.max(0, Math.floor((y - origin.y) / cell.h)))
+});
 
 /** What a latched Ctrl makes of the next input: a control code, or the xterm Ctrl form of a cursor/edit key. */
 export function ctrlSeq(seq) {

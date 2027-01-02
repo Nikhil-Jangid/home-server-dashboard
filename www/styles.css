@@ -265,8 +265,8 @@ button, input { font: inherit; }
 .ev-ago { flex: none; color: var(--t-vfaint); font-size: 11px; }
 .ev-empty { font-family: var(--mono); font-size: 13px; color: var(--healthy); display: flex; align-items: center; gap: 11px; }
 .ev-muted { opacity: .55; }
-.ev-hide { display: none; flex: none; font-size: 11px; }
-.ev-row.open .ev-hide { display: inline; }
+.ev-hide, .ev-copy { display: none; flex: none; font-size: 11px; }
+.ev-row.open .ev-hide, .ev-row.open .ev-copy { display: inline; }
 #errors .section-head { flex-wrap: wrap; }
 #errors .section-head .h2 { margin-right: auto; }
 .ev-mutes { margin-bottom: 14px; font-family: var(--mono); font-size: 12px; }
@@ -280,8 +280,8 @@ button, input { font: inherit; }
   #ev-chips .chip { flex: none; }
 }
 @media (pointer: coarse) {
-  #ev-chips .chip, #ev-hidden, #ev-manage, #errors .ev-row.open .ev-hide, .ev-mute .link-btn, #ev-status .link-btn { min-height: 44px; min-width: 44px; display: inline-flex; align-items: center; justify-content: center; }
-  .ev-row:not(.open) .ev-hide { display: none; }
+  #ev-chips .chip, #ev-hidden, #ev-manage, #errors .ev-row.open .ev-hide, #errors .ev-row.open .ev-copy, .ev-mute .link-btn, #ev-status .link-btn { min-height: 44px; min-width: 44px; display: inline-flex; align-items: center; justify-content: center; }
+  .ev-row:not(.open) .ev-hide, .ev-copy { display: none; }
   .ev-mute { align-items: center; }
 }
 /* ===== end Errors ===== */
@@ -307,7 +307,7 @@ button, input { font: inherit; }
 .icon-btn { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 7px; border: 1px solid color-mix(in srgb, var(--t-primary) 8%, transparent); background: var(--btn-bg); color: var(--t-dim); cursor: pointer; padding: 0; }
 .icon-btn:hover { color: var(--healthy-hover); border-color: color-mix(in srgb, var(--healthy) 40%, transparent); }
 .term-body { position: relative; flex: 1; min-height: 0; background: var(--term-bg); }
-.term-out { margin: 0; height: 100%; overflow: auto; scrollbar-gutter: stable; padding: 14px 18px 16px 22px; font-family: 'JBM Nerd', var(--mono); font-size: 13px; line-height: 1.5; color: var(--t-term); white-space: pre-wrap; word-break: break-word; outline: none; user-select: text; cursor: text; }
+.term-out { margin: 0; height: 100%; overflow: auto; scrollbar-gutter: stable; padding: 14px 18px 16px 22px; font-family: 'JBM Nerd', var(--mono); font-size: 13px; line-height: 1.5; color: var(--t-term); white-space: break-spaces; line-break: anywhere; overscroll-behavior: contain; outline: none; user-select: text; cursor: text; }
 /* ANSI output: the 16 palette colours follow the theme; 256-colour and truecolor arrive as inline style properties */
 .fg-0 { color: var(--ansi-0); } .bg-0 { background: var(--ansi-0); }
 .fg-1 { color: var(--ansi-1); } .bg-1 { background: var(--ansi-1); }
@@ -326,16 +326,24 @@ button, input { font: inherit; }
 .fg-14 { color: var(--ansi-14); } .bg-14 { background: var(--ansi-14); }
 .fg-15 { color: var(--ansi-15); } .bg-15 { background: var(--ansi-15); }
 .t-b { font-weight: 700; } .t-d { -webkit-text-fill-color: color-mix(in srgb, currentColor 65%, transparent); } .t-i { font-style: italic; } .t-u { text-decoration: underline; }
+/* A full-screen program (nano, vim, htop) owns the whole grid: nothing scrolls or wraps, swipes go to the program */
+.term-shell.full .term-out { overflow: hidden; white-space: pre; touch-action: none; }
+.term-shell.full .term-input { touch-action: none; }
+.term-cursor[hidden] { display: none; }
+.term-jump { position: absolute; right: 22px; bottom: 14px; z-index: 2; padding: 8px 14px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--healthy) 32%, transparent); background: var(--btn-bg); color: var(--t-secondary); font-size: 12px; cursor: pointer; box-shadow: var(--shadow-term); }
+.term-jump.fresh { border-color: var(--healthy); color: var(--healthy-hover); }
+.term-jump[hidden], .term-note[hidden] { display: none; }
+.term-note { position: absolute; left: 50%; top: 12px; transform: translateX(-50%); z-index: 3; max-width: 90%; padding: 7px 14px; border-radius: 8px; border: 1px solid var(--border); background: var(--btn-bg); color: var(--t-secondary); font-size: 12px; pointer-events: none; }
 .term-cursor { display: inline-block; width: 1ch; margin-right: -1ch; height: 15px; vertical-align: -3px; background: var(--healthy); animation: blk 1.2s steps(1) infinite; }
 .term-overlay { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; background: color-mix(in srgb, var(--term-bg) 90%, transparent); backdrop-filter: blur(2px); padding: 16px; }
 .term-ov-title { font-size: 13px; letter-spacing: .04em; color: var(--t-muted); }
 .term-ov-reason { font-size: 11px; color: var(--t-faint); max-width: 440px; text-align: center; line-height: 1.6; }
 .ghost-btn { display: flex; align-items: center; gap: 8px; padding: 9px 16px; border-radius: 8px; border: 1px solid color-mix(in srgb, var(--healthy) 32%, transparent); background: color-mix(in srgb, var(--healthy) 8%, transparent); color: var(--healthy-hover); font-size: 11px; letter-spacing: .1em; cursor: pointer; }
 .ghost-btn:hover { background: color-mix(in srgb, var(--healthy) 16%, transparent); }
-.term-input { position: absolute; left: 0; top: 0; width: 1px; height: 1px; padding: 0; border: 0; margin: 0; opacity: 0; resize: none; overflow: hidden;
-  font-size: 16px; caret-color: transparent; pointer-events: none; } /* 16 px: iOS zooms the page into smaller inputs */
+.term-input { position: absolute; left: 0; top: 0; width: 1px; height: 1px; padding: 0; border: 0; margin: 0; resize: none; overflow: hidden; outline: none;
+  font-family: var(--mono); text-align: center; white-space: pre; font-size: 16px; color: transparent; background: transparent; caret-color: transparent; pointer-events: none; z-index: 1; } /* invisible but holdable; 16 px: iOS zooms the page into smaller inputs */
 .term-keys { display: none; } /* shown for coarse pointers only (see the touch block below) */
-.term-key { flex: 1 0 auto; padding: 0 6px; border-radius: 8px; border: 1px solid color-mix(in srgb, var(--t-primary) 10%, transparent); background: var(--btn-bg); color: var(--t-secondary); font-size: 13px; cursor: pointer; touch-action: manipulation; user-select: none; -webkit-user-select: none; }
+.term-key { flex: 1 0 auto; padding: 0 6px; border-radius: 8px; border: 1px solid color-mix(in srgb, var(--t-primary) 10%, transparent); background: var(--btn-bg); color: var(--t-secondary); font-size: 13px; cursor: pointer; touch-action: manipulation; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 .term-key[aria-pressed="true"] { border-color: color-mix(in srgb, var(--healthy) 55%, transparent); background: color-mix(in srgb, var(--healthy) 16%, transparent); color: var(--healthy-hover); }
 .term-key:focus-visible { outline: 2px solid var(--healthy); outline-offset: 2px; }
 .term-grab { height: 12px; flex: none; display: flex; align-items: center; justify-content: center; background: var(--term-head); border-top: 1px solid color-mix(in srgb, var(--t-primary) 6%, transparent); cursor: ns-resize; touch-action: none; }
@@ -483,6 +491,8 @@ button, input { font: inherit; }
 
 /* Header on phones: host + status, then the three stats in a row, then Refresh and Theme sharing a row */
 @media (max-width: 479.98px) {
+  .term-lights { display: none; } /* room for four 44 px terminal buttons */
+  .term-head { gap: 8px; padding: 0 8px 0 12px; }
   .header { gap: 14px; }
   .host { flex: 1 1 100%; margin-right: 0; }
   .host-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -528,4 +538,8 @@ button, input { font: inherit; }
   .term-grab { height: 22px; }
   .term-keys { display: flex; gap: 4px; flex: none; padding: 6px 4px; overflow-x: auto; background: var(--term-head); border-top: 1px solid var(--border); }
   .term-key { min-height: 44px; min-width: 44px; }
+  .term-jump { min-height: 44px; min-width: 44px; }
+  .term-shell.fs .term-panel { inset: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); border-radius: 0; }
+  .term-shell.kb .term-head { height: 48px; } /* room for more lines above the keyboard */
+  .term-shell.kb .term-grab { display: none; }
 }
