@@ -2,7 +2,7 @@
 
 One page that shows your home server at a glance: CPU, memory, temperatures, every drive, network
 traffic, a GPU if there is one, every Docker container, the errors your server has logged, Quick Launch
-tiles that open the web apps you run, and a web terminal into your own account. Install it with a single
+tiles that open the web apps you run, and a web terminal into your own account that works well on a phone. Install it with a single
 `sudo ./setup.sh`. It finds your drives, network adapters and containers by itself. Nothing to edit unless you want to.
 
 > **Read this first**
@@ -211,6 +211,23 @@ command to turn on and `--uninstall` to remove:
 - **Mount guard**: stops a missing USB drive from filling up your system drive.
 - **Recommended settings** for SSH, the firewall (including Docker's ports, which skip it), logs and drives.
 
+## The terminal
+
+Works with a keyboard and mouse, and is made to be usable on a phone or tablet too:
+
+- **Move the cursor:** tap where you want it, or hold the space bar and slide.
+- **Paste:** hold a finger on the line you are typing. Several lines wait for Enter instead of running at once.
+- **Keys your phone lacks:** Esc, Tab, Ctrl, arrows, `^C | / - ~`, Home and End sit under the terminal. Hold an
+  arrow or backspace to repeat it.
+- **Full-screen programs** such as `nano`, `vim`, `htop` and `less` work, including taps and swipes.
+- **Copy** takes the output of the last command; **Latest** jumps back down after you scrolled up.
+- **Your session stays alive** when the phone locks or the connection drops. The page reconnects by itself, asks for
+  the terminal password again and shows what you missed. It ends when you type `exit`, after 24 hours with nobody
+  connected, or when the terminal service or the server restarts. One device at a time: opening it on another moves
+  it there. This needs Linux 6.5 or newer; on Debian 12's standard kernel each connection gets a new shell.
+
+On a phone, use the browser's **Add to Home Screen** to open the dashboard like an app.
+
 ## Updating
 
 ```sh
@@ -265,11 +282,12 @@ Serve settings on the server). Setup masks the ttyd package's own `ttyd.service`
 - **Glances** (127.0.0.1:61208) collects CPU, memory, drives, network, sensors, GPU and Docker stats. It runs
   as its own system user (`hsd-glances`) from a root-owned install in `/opt/home-server-dashboard`, because it is
   the only part that may read Docker.
-- **ttyd** (127.0.0.1:7681) runs the web terminal behind its own scrypt login with a retry throttle.
+- **ttyd** (127.0.0.1:7681) runs the web terminal behind its own scrypt login with a retry throttle. After the
+  login, `term/session_keeper.py` keeps the shell running between connections; only the terminal service can reach it.
 
 The backends listen only on 127.0.0.1. dash-events and Glances run under systemd sandboxing; the terminal is
 deliberately not sandboxed, because after its login it is your normal shell. Developers: run all tests
-with `bash scripts/check.sh` (needs Node 20+ and Python 3.10+).
+with `bash scripts/check.sh` (needs Node 20+ and Python 3.11+).
 
 ## Licence
 

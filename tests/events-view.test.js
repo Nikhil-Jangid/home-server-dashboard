@@ -214,6 +214,24 @@ test('Hide similar adds a local mute for this visit only, and "N hidden · show"
   assert.equal(rowsOf(t.page).length, 1);
 });
 
+test('Copy puts one entry on the clipboard and leaves the row open', async () => {
+  const copied = [];
+  const had = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { clipboard: { writeText: async t => { copied.push(t); } } } });
+  try {
+    const t = harness({ recent: [ev('c', { source: 'kernel', message: 'Bad sector' })] });
+    t.es().emit('open');
+    await t.flush();
+    const row = rowsOf(t.page)[0], btn = row.childNodes.find(c => c.classList.contains('ev-copy'));
+    t.page.list.fire('click', { target: row });
+    t.page.list.fire('click', { target: btn });
+    await t.flush();
+    assert.deepEqual(copied, ['kernel: Bad sector']);
+    assert.equal(btn.textContent, 'Copied');
+    assert.equal(row.classList.contains('open'), true);
+  } finally { if (had) Object.defineProperty(globalThis, 'navigator', had); else delete globalThis.navigator; }
+});
+
 const hideRow = async (t, pick) => {
   const row = rowsOf(t.page).find(pick);
   t.page.list.fire('click', { target: hideBtn(row) });

@@ -195,6 +195,9 @@ __dash_prompt() {
 }
 
 if [ -z "${DASH_RC_FUNCS_ONLY-}" ]; then
+  # Off before the profiles run, not only after: systemd's profile.d hook puts a $(...) in PS0 when it finds
+  # promptvars on, and bash would then print that text before every command's output.
+  shopt -u promptvars
   # --rcfile and -l don't combine, so do what a login shell would, then what ~/.bashrc would.
   [ -r /etc/profile ] && . /etc/profile
   __dash_prof=""
@@ -212,6 +215,13 @@ if [ -z "${DASH_RC_FUNCS_ONLY-}" ]; then
     . "$HOME/.bashrc"
   fi
   unset __dash_f __dash_prof
+
+  # Let a tap or click move the cursor in nano and vim, here only. "sudo " ends in a space so the alias after it
+  # is expanded too (sudo nano FILE). An alias the owner already has is left alone.
+  alias nano >/dev/null 2>&1 || alias nano='nano --mouse'
+  alias vim >/dev/null 2>&1 || alias vim="vim -c 'set mouse=a'"
+  alias vi >/dev/null 2>&1 || alias vi="vi -c 'set mouse=a'"
+  alias sudo >/dev/null 2>&1 || alias sudo='sudo '
 
   # PS1 is rebuilt as plain text each prompt, so prompt expansion of $(...) is not needed (and is unsafe
   # for directory and branch names).

@@ -35,6 +35,18 @@ def bash(script, cwd=None, env_extra=None):
 
 
 class BashrcTest(unittest.TestCase):
+    def test_profile_hooks_see_promptvars_off(self):
+        # systemd's profile.d script sets PS0='$(__systemd_osc_context_ps0)' unless promptvars is off; with
+        # promptvars turned off only afterwards, bash printed that text before every command's output.
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, ".bash_profile").write_text("shopt -q promptvars || return 0\nPS0='$(hook)'\n")
+            r = subprocess.run(["bash", "--noprofile", "--norc", "-c", f'. "{RC}"; printf "PS0=[%s]" "$PS0"; shopt promptvars; true'],
+                               env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": d, "TERM": "xterm-256color"},
+                               capture_output=True, timeout=30)
+        out = r.stdout.decode()
+        self.assertIn("PS0=[]", out)
+        self.assertRegex(out, r"promptvars\s+off")
+
     def test_syntax(self):
         r = subprocess.run(["bash", "-n", str(RC)], capture_output=True)
         self.assertEqual(r.returncode, 0, r.stderr)

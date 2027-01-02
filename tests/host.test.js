@@ -37,5 +37,8 @@ test('index.html has a Quick Launch problems line and no pool wording', () => {
 test('the page loads nothing from other sites and has its own icon', () => {
   const html = src('index.html');
   assert.doesNotMatch(html, /https?:\/\/(?!www\.w3\.org)/);
-  assert.match(html, /<link rel="icon" href="data:,">/);
+  const icons = [...html.matchAll(/<link rel="(?:icon|apple-touch-icon)"[^>]* href="([^"]+)"/g)].map(m => m[1]);
+  const manifest = JSON.parse(readFileSync(new URL('../www/manifest.json', import.meta.url), 'utf8'));
+  assert.equal(icons.length, 2);
+  for (const f of [...icons, ...manifest.icons.map(i => i.src)]) assert.ok(readFileSync(new URL('../www/' + f, import.meta.url)).length > 0, f);
 });

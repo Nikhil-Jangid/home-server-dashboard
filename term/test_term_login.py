@@ -644,21 +644,21 @@ class MainTest(Base):
             with self.subTest(item=type(item).__name__):
                 execv = mock.Mock()
                 fio = FakeIO([item])
-                self.assertEqual(tl.main([], io=fio, execv=execv), 1)
+                self.assertEqual(tl.main([], enter=tl.exec_shell, io=fio, execv=execv), 1)
                 execv.assert_not_called()
                 if isinstance(item, TimeoutError):
                     self.assertIn("\nLogin timed out after 60 seconds.\n", fio.writes)
         # the same at the password prompt
         for item in [EOFError(), KeyboardInterrupt(), TimeoutError()]:
             execv = mock.Mock()
-            self.assertEqual(tl.main([], io=FakeIO([self.me, item]), execv=execv), 1)
+            self.assertEqual(tl.main([], enter=tl.exec_shell, io=FakeIO([self.me, item]), execv=execv), 1)
             execv.assert_not_called()
 
     def test_syslog_priorities_and_no_password_anywhere(self):
         secret = "hunter2-secret-guess"
         fio = FakeIO([self.me, secret, "eve", secret + "x", self.me, GOOD_PW])
         execv = mock.Mock()
-        self.assertEqual(tl.main([], io=fio, execv=execv), 0)
+        self.assertEqual(tl.main([], enter=tl.exec_shell, io=fio, execv=execv), 0)
         self.openlog.assert_called_once_with(ident="term-login", logoption=0, facility=syslog.LOG_AUTH)
         calls = [c.args for c in self.syslog.call_args_list]
         self.assertEqual(calls, [
@@ -683,7 +683,7 @@ class MainTest(Base):
 
         execv = mock.Mock(side_effect=lambda *a: order.append("execv"))
         with mock.patch.object(tl.Throttle, "record_success", spy_success):
-            self.assertEqual(tl.main([], io=FakeIO([self.me, GOOD_PW]), execv=execv), 0)
+            self.assertEqual(tl.main([], enter=tl.exec_shell, io=FakeIO([self.me, GOOD_PW]), execv=execv), 0)
         execv.assert_called_once_with("/bin/bash", ["bash", "--rcfile", RCFILE, "-i"])
         self.assertTrue(os.path.isabs(execv.call_args.args[1][2]))
         self.assertEqual(order, ["record_success", "execv"])
@@ -691,7 +691,7 @@ class MainTest(Base):
         for lines in ([self.me, "wrong"] * 3, ["root", GOOD_PW] * 3, [self.me, ValueError()] * 3, []):
             with self.subTest(lines=lines):
                 execv = mock.Mock()
-                self.assertEqual(tl.main([], io=FakeIO(lines), execv=execv), 1)
+                self.assertEqual(tl.main([], enter=tl.exec_shell, io=FakeIO(lines), execv=execv), 1)
                 execv.assert_not_called()
 
     def test_exec_failure_is_logged_without_traceback(self):            # M4
@@ -699,7 +699,7 @@ class MainTest(Base):
         fio = FakeIO([self.me, GOOD_PW])
         execv = mock.Mock(side_effect=OSError(2, "No such file", "/bin/bash"))
         with mock.patch("sys.stderr", err):
-            self.assertEqual(tl.main([], io=fio, execv=execv), 1)
+            self.assertEqual(tl.main([], enter=tl.exec_shell, io=fio, execv=execv), 1)
         self.assertEqual(err.getvalue(), "")
         self.assertEqual(fio.writes[-1], tl.MSG_INTERNAL)
         self.assertIn((syslog.LOG_ERR, "exec failed"), [c.args for c in self.syslog.call_args_list])
@@ -710,7 +710,7 @@ class MainTest(Base):
         fio = FakeIO([self.me, GOOD_PW])
         execv = mock.Mock()
         with mock.patch.object(tl.pwd, "getpwuid", side_effect=KeyError("uid 501")), mock.patch("sys.stderr", err):
-            self.assertEqual(tl.main([], io=fio, execv=execv), 1)
+            self.assertEqual(tl.main([], enter=tl.exec_shell, io=fio, execv=execv), 1)
         execv.assert_not_called()
         self.assertEqual(err.getvalue(), "")
         self.assertEqual(fio.writes, [tl.MSG_INTERNAL])
@@ -728,7 +728,7 @@ class MainTest(Base):
                 return FakeIO.read_line(s, *a)
 
         execv = mock.Mock(side_effect=lambda *a: order.append(("execv",)))
-        self.assertEqual(tl.main([], io=OrderIO([self.me, GOOD_PW]), execv=execv), 0)
+        self.assertEqual(tl.main([], enter=tl.exec_shell, io=OrderIO([self.me, GOOD_PW]), execv=execv), 0)
         first_read = order.index(("read",))
         self.assertIn(("setrlimit", resource.RLIMIT_CORE, (0, 99)), order[:first_read])
         self.assertIn(("signal", signal.SIGQUIT, signal.SIG_IGN), order[:first_read])
@@ -740,7 +740,7 @@ class MainTest(Base):
     def test_unexpected_error_never_execs(self):
         execv = mock.Mock()
         with mock.patch.object(tl.Throttle, "wait_remaining", side_effect=OSError("disk gone")):
-            self.assertEqual(tl.main([], io=FakeIO([self.me, GOOD_PW]), execv=execv), 1)
+            self.assertEqual(tl.main([], enter=tl.exec_shell, io=FakeIO([self.me, GOOD_PW]), execv=execv), 1)
         execv.assert_not_called()
 
     def test_unknown_arguments_refused(self):
@@ -749,6 +749,24 @@ class MainTest(Base):
             with self.subTest(argv=argv), mock.patch("sys.stderr", io.StringIO()):
                 self.assertEqual(tl.main(argv, io=FakeIO([self.me, GOOD_PW]), execv=execv), 2)
         execv.assert_not_called()
+
+    def test_session_is_entered_only_after_success_and_without_the_password(self):
+        execv = mock.Mock()
+        self.assertEqual(tl.main([], io=FakeIO([self.me, GOOD_PW]), execv=execv), 0)
+        path, args = execv.call_args.args
+        self.assertEqual(args[1:], ["-I", tl.KEEPER, "attach", "7"])       # 7 = the soft core limit before login
+        self.assertEqual(path, args[0])
+        self.assertNotIn(GOOD_PW, repr(execv.call_args))
+        for lines in ([self.me, "wrong"] * 3, ["root", GOOD_PW] * 3, []):
+            execv = mock.Mock()
+            self.assertEqual(tl.main([], io=FakeIO(lines), execv=execv), 1)
+            execv.assert_not_called()
+
+    def test_without_the_keeper_file_login_gives_a_plain_shell(self):
+        execv = mock.Mock()
+        with mock.patch.object(tl, "KEEPER", "/nonexistent/session_keeper.py"):
+            self.assertEqual(tl.main([], io=FakeIO([self.me, GOOD_PW]), execv=execv), 0)
+        execv.assert_called_once_with("/bin/bash", ["bash", "--rcfile", RCFILE, "-i"])
 
     def test_exec_shell_sets_environment(self):
         execv = mock.Mock()
@@ -810,7 +828,7 @@ class MainTest(Base):
                 self.syslog.reset_mock()
                 execv = mock.Mock()
                 fio = FakeIO([self.me, GOOD_PW])
-                self.assertEqual(tl.main([], io=fio, execv=execv), 1)
+                self.assertEqual(tl.main([], enter=tl.exec_shell, io=fio, execv=execv), 1)
                 self.assertEqual(fio.writes, ["Terminal login is not set up. On the server run: "
                                               "cd home-server-dashboard && sudo ./setup.sh\n"])
                 self.assertEqual(fio.reads, [])

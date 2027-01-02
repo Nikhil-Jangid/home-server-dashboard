@@ -1,4 +1,5 @@
 // Errors section view: row rendering, filter persistence, live stream wiring.
+import { copyText } from './copy.js';
 import { h, setChildren } from './dom.js';
 import { ago, COLORS } from './format.js';
 import {
@@ -15,6 +16,7 @@ export function renderEventRow(e, now = Date.now()) {
     h('span', { class: 'ev-msg', title: e.message }, e.message),
     e.count > 1 ? h('span', { class: 'ev-count' }, '×' + e.count) : null,
     h('span', { class: 'ev-ago' }, ago(e.last_ts, now)),
+    h('button', { class: 'ev-copy link-btn', type: 'button' }, 'Copy'),
     h('button', { class: 'ev-hide link-btn', type: 'button' }, e.priority <= 3 ? 'Hide similar errors' : 'Hide similar')
   );
 }
@@ -200,6 +202,15 @@ export function mountEvents({ onBadge = () => {}, mutes = [], env = {} } = {}) {
     const row = e.target.closest('.ev-row');
     if (!row) return;
     const id = row.dataset.id;
+    const copy = e.target.closest('.ev-copy');
+    if (copy) {
+      const entry = byIdEntry.get(String(id));
+      if (entry) copyText(entry.source + ': ' + entry.message).then(ok => {
+        copy.textContent = ok ? 'Copied' : 'Could not copy';
+        setT(() => { copy.textContent = 'Copy'; }, 1500);
+      });
+      return;
+    }
     if (e.target.closest('.ev-hide')) {
       const entry = byIdEntry.get(String(id));
       if (!entry) return;
