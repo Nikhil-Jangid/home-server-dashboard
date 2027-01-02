@@ -491,13 +491,14 @@ test('a dropped connection comes back by itself and keeps the text; the kept ses
   assert.equal(page['term-out'].textContent, 'all of it');
 });
 
+const PLAIN = /dash-plain/;
 test('exit, a takeover and an unfinished login do not reconnect', async () => {
   for (const [msg, re] of [['\x1b]7337;dash-exit\x07', /closed this session/], ['\x1b]7337;dash-taken\x07', /another device/],
-    ['\x1b]7337;dash-plain\x07', /session has ended/], ['', /login was not completed/]]) {
+    ['\x1b]7337;dash-plain\x07', /session has ended/], ['\x1b]7337;dash-closed\x07', /login was not completed/]]) {
     sockets = []; fetches = 0; resolvers = [];
     await openTerminal();
     if (msg) sockets[0].message(msg);
-    sockets[0].onclose({ code: 1000, wasClean: true });
+    sockets[0].onclose(PLAIN.test(msg) ? { code: 1000, wasClean: true } : { code: 1006, wasClean: false }); // how ttyd really ends one
     mock.timers.tick(60_000);
     assert.equal(fetches, 1);
     assert.match(page['term-overlay-reason'].textContent, re);

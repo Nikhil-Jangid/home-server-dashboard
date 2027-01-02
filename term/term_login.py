@@ -721,6 +721,14 @@ def main(argv=None, *, io=None, execv=os.execv, enter=exec_session):
 
 if __name__ == "__main__":
     rc = main()
-    # ttyd reports a non-zero exit to the page as a lost connection, which the page answers by reconnecting. A login
-    # that was given up or refused is not that: exit 0, and the page waits for the user.
-    sys.exit(rc if len(sys.argv) > 1 else 0)
+    if len(sys.argv) > 1:
+        sys.exit(rc)
+    # ttyd drops the connection without a close message, so the page cannot tell a login that was given up or refused
+    # from a lost network, and would reconnect for ever. Say so, in the marker form www/js/vt.js strips.
+    if rc:
+        try:
+            os.write(1, b"\x1b]7337;dash-closed\x07")
+            time.sleep(0.3)                         # ttyd can drop output that arrives as the process exits
+        except OSError:
+            pass
+    sys.exit(0)
