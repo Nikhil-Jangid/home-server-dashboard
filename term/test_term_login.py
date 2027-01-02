@@ -12,6 +12,8 @@ import pty
 import resource
 import signal
 import stat
+import subprocess
+import sys
 import syslog
 import tempfile
 import termios
@@ -1051,6 +1053,15 @@ class TtyIOTest(unittest.TestCase):
     def test_write(self):
         self.tio.write("héllo")
         self.assertIn("héllo".encode(), self.drain_master())
+
+
+class ScriptTest(unittest.TestCase):
+    def test_a_login_that_was_given_up_tells_the_page_and_exits_0(self):
+        with tempfile.TemporaryDirectory() as home:             # no password set up here: refused at once
+            r = subprocess.run([sys.executable, "-I", str(Path(__file__).with_name("term_login.py"))], stdin=subprocess.DEVNULL,
+                               env={"HOME": home, "PATH": os.environ.get("PATH", "")}, capture_output=True, timeout=30)
+        self.assertEqual(r.returncode, 0)
+        self.assertTrue(r.stdout.endswith(b"\x1b]7337;dash-closed\x07"), r.stdout)
 
 
 if __name__ == "__main__":

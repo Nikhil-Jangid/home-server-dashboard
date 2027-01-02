@@ -4,7 +4,7 @@ export { charWidth };
 
 // Terminal model (line mode with scrollback, plus a full-screen mode in screen.js) + ttyd wire protocol. No DOM access.
 const OSC = /\x1b\]([^\x07\x1b]*)(?:\x07|\x1b\\)|\x1b[PX^_][^\x1b]*\x1b\\/g; // OSC, and the DCS/SOS/PM/APC strings
-const MARK = '7337;dash-'; // private OSC the login program uses to tell the page what happened (ready, exit, taken)
+const MARK = '7337;dash-'; // private OSC the login program uses to tell the page what happened (ready, exit, taken, closed)
 const CSI = /\x1b\[([0-9;:?>=]*)([ -\/]*)([@-~])/y; // sticky: matched in place, without copying the rest of the frame
 const MAX_PENDING = 4096;
 const MAX_COLS = 4096;

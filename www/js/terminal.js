@@ -38,7 +38,7 @@ const AUTH_REASON = 'Not authorised — the terminal session was refused. Reload
 export function mountTerminal({ onState = () => {} } = {}) {
   const $ = id => document.getElementById(id);
   const out = $('term-out'), shell = $('term-shell'), panel = $('term-panel'), scrim = $('term-scrim');
-  let mark = ''; // the last dash-* marker: what the login program says happened (ready, plain, exit, taken)
+  let mark = ''; // the last dash-* marker: what the login program says happened (ready, plain, exit, taken, closed)
   const vt = createVt({ onMark: word => { if (word === 'replay') vt.clear(); else mark = word; } });
   const cursor = h('span', { class: 'term-cursor' });
   let opened = false;      // a connection has worked since the page loaded
@@ -258,7 +258,7 @@ export function mountTerminal({ onState = () => {} } = {}) {
       else if (mark === 'exit') { retry.stop(); setStatus('dead', 'You closed this session.'); }
       else if (mark === 'taken') { retry.stop(); setStatus('dead', 'This session is open on another device. Reconnect to move it back here.'); }
       else if (ev.wasClean && mark === 'plain') { retry.stop(); setStatus('dead', 'This session has ended.'); }
-      else if (ev.wasClean) { retry.idle(); setStatus('dead', 'The login was not completed (code ' + ev.code + ').'); }
+      else if (mark === 'closed' || ev.wasClean) { retry.idle(); setStatus('dead', 'The login was not completed.'); } // ttyd itself never closes cleanly
       else lost('Lost connection to the terminal. Check that ttyd-dash is running and Tailscale is connected.');
     };
   }

@@ -576,6 +576,7 @@ def attach(core_soft=0, state_dir=STATE_DIR, argv=None, fd_in=0, fd_out=1):
             termios.tcsetattr(fd_in, termios.TCSANOW, saved)
             if reason in ("exit", "taken"):
                 write_all(fd_out, (MARK % reason).encode())
+                time.sleep(0.3)                                 # ttyd can drop output that arrives as the process exits
         except (OSError, termios.error):
             pass
     return 0 if reason != "lost" else 1
